@@ -753,9 +753,13 @@
 
     <nav class="nav">
       <div class="nav-section">Monitor</div>
-      <button class="nav-item active" data-page="dashboard">
-        <span class="nav-icon">⌂</span><span class="nav-label">Dashboard</span>
+      <button class="nav-item nav-parent parent-active" id="dashboardNavToggle" type="button" aria-expanded="true" aria-controls="dashboardSubmenu" aria-label="Dashboard menu">
+        <span class="nav-icon">⌂</span><span class="nav-label">Dashboard</span><span class="nav-chevron" aria-hidden="true">▾</span>
       </button>
+      <div class="nav-submenu" id="dashboardSubmenu">
+        <button class="nav-item nav-child active" data-page="dashboard" type="button" aria-label="Overview"><span class="nav-icon">▥</span><span class="nav-label">Overview</span></button>
+        <button class="nav-item nav-child" data-page="neighbors" type="button" aria-label="Neighbors"><span class="nav-icon">♧</span><span class="nav-label">Neighbors</span></button>
+      </div>
       <div class="nav-section">Network</div>
       <button class="nav-item nav-parent" id="interfacesNavToggle" type="button" aria-expanded="true" aria-controls="interfacesSubmenu">
         <span class="nav-icon">⇄</span><span class="nav-label">Interfaces</span><span class="nav-chevron" aria-hidden="true">▾</span>
@@ -770,10 +774,10 @@
         <button class="nav-item nav-child" data-page="vlans" type="button">
           <span class="nav-icon">◇</span><span class="nav-label">VLANs</span>
         </button>
+        <button class="nav-item nav-child" data-page="wireless" type="button" aria-label="Wireless">
+          <span class="nav-icon">◉</span><span class="nav-label">Wireless</span>
+        </button>
       </div>
-      <button class="nav-item" data-page="wireless">
-        <span class="nav-icon">◉</span><span class="nav-label">Wireless</span>
-      </button>
       <button class="nav-item" data-page="floating">
         <span class="nav-icon">◎</span><span class="nav-label">Floating IPs</span>
       </button>
@@ -891,14 +895,6 @@
 
         <div class="card" style="margin-top:16px">
           <div class="card-header">
-            <div><h2>Neighbors</h2><span>Live ARP neighbors and active Kea DHCP leases</span></div>
-            <span id="dashboardNeighborCount">0 neighbors</span>
-          </div>
-          <div id="dashboardNeighbors"><div class="iface-meta">Loading neighbors…</div></div>
-        </div>
-
-        <div class="card" style="margin-top:16px">
-          <div class="card-header">
             <h2>Recent Events</h2>
             <span>Today</span>
           </div>
@@ -911,6 +907,18 @@
             </table>
           </div>
         </div>
+      </div>
+
+      <!-- NEIGHBORS -->
+      <div class="page" id="page-neighbors">
+        <div class="card">
+          <div class="card-header">
+            <div><h2>Neighbors</h2><span>Live ARP neighbors and active Kea DHCP leases</span></div>
+            <span id="dashboardNeighborCount">0 neighbors</span>
+          </div>
+          <div id="dashboardNeighbors"><div class="iface-meta">Loading neighbors…</div></div>
+        </div>
+
       </div>
 
       <!-- INTERFACES -->
@@ -1329,6 +1337,7 @@
       renderRecentEvents(data.recent_events || []);
       renderInterfaces(data.interfaces || []);
     } catch (err) {
+      const traffic = document.getElementById("dashboardTrafficSummary");
       if (traffic) traffic.textContent = "Traffic unavailable";
       showToast("Dashboard API error: " + err.message);
     } finally {
@@ -1411,7 +1420,10 @@
       if (!best.hostname && other.hostname) best.hostname = other.hostname;
       if (!best.alias_hostname && other.alias_hostname) best.alias_hostname = other.alias_hostname;
       const sources = [String(prior.source || ""), String(n.source || "")].join(" ").toUpperCase();
-      if (sources.includes("ARP") && sources.includes("DHCP")) best.source = "ARP + DHCP";
+      if (sources.includes("ARP") && sources.includes("DHCP")) {
+        const wifi = [prior.source, n.source].map(s => String(s || "").match(/Wi-Fi \([^)]*\)/)).find(Boolean);
+        best.source = "ARP + DHCP" + (wifi ? " + " + wifi[0] : "");
+      }
       selected.set(key, best);
     }
     const groups = new Map();
@@ -2064,6 +2076,7 @@
 
   const pageInfo = {
     dashboard: ["Dashboard", "Router overview and live network status"],
+    neighbors: ["Neighbors", "Live ARP neighbors and active Kea DHCP leases"],
     interfaces: ["Physical Interfaces", "Physical Ethernet and other Linux interfaces"],
     wireless: ["Wireless", "Linux wireless network interfaces"],
     bridges: ["Bridges", "Linux bridge devices and member interfaces"],
@@ -2076,27 +2089,31 @@
     system: ["System", "Router operating system and services"]
   };
 
-  const interfacesNavToggle = document.getElementById("interfacesNavToggle");
-  const interfacesSubmenu = document.getElementById("interfacesSubmenu");
-  interfacesNavToggle.addEventListener("click", () => {
-    const expanded = interfacesNavToggle.getAttribute("aria-expanded") !== "true";
-    interfacesNavToggle.setAttribute("aria-expanded", String(expanded));
-    interfacesSubmenu.hidden = !expanded;
-  });
-
-  document.querySelectorAll(".nav-item").forEach(item => {
-    item.addEventListener("click", () => {
-      navigate(item.dataset.page);
+  const navGroups = [
+    {toggle: document.getElementById("dashboardNavToggle"), submenu: document.getElementById("dashboardSubmenu"), pages: ["dashboard", "neighbors"]},
+    {toggle: document.getElementById("interfacesNavToggle"), submenu: document.getElementById("interfacesSubmenu"), pages: ["interfaces", "bridges", "vlans", "wireless"]}
+  ];
+  navGroups.forEach(({toggle, submenu}) => {
+    toggle.addEventListener("click", () => {
+      const expanded = toggle.getAttribute("aria-expanded") !== "true";
+      toggle.setAttribute("aria-expanded", String(expanded));
+      submenu.hidden = !expanded;
     });
+  });
+  document.querySelectorAll(".nav-item[data-page]").forEach(item => {
+    item.addEventListener("click", () => navigate(item.dataset.page));
   });
 
   function navigate(page) {
-    const interfacePage = ["interfaces", "bridges", "vlans"].includes(page);
-    interfacesNavToggle.classList.toggle("parent-active", interfacePage);
-    if (interfacePage) {
-      interfacesNavToggle.setAttribute("aria-expanded", "true");
-      interfacesSubmenu.hidden = false;
-    }
+    if (!Object.hasOwn(pageInfo, page)) return;
+    navGroups.forEach(({toggle, submenu, pages}) => {
+      const active = pages.includes(page);
+      toggle.classList.toggle("parent-active", active);
+      if (active) {
+        toggle.setAttribute("aria-expanded", "true");
+        submenu.hidden = false;
+      }
+    });
     document.querySelectorAll(".nav-item").forEach(x => {
       x.classList.toggle("active", x.dataset.page === page);
     });
@@ -2109,7 +2126,7 @@
     document.getElementById("pageSubtitle").textContent = pageInfo[page][1];
 
     history.replaceState(null, "", "#" + page);
-    if (page === "dashboard") loadDashboard();
+    if (["dashboard", "neighbors"].includes(page)) loadDashboard();
     if (page === "interfaces") loadInterfaces();
     if (page === "wireless") loadWireless();
     if (page === "bridges") loadBridges();
@@ -2525,7 +2542,7 @@
   function refreshCurrentPage() {
     loadConfigStatus();
     const page = location.hash.replace("#", "") || "dashboard";
-    if (page === "dashboard") loadDashboard();
+    if (["dashboard", "neighbors"].includes(page)) loadDashboard();
     if (page === "interfaces") loadInterfaces();
     if (page === "wireless") loadWireless();
     if (page === "bridges") loadBridges();
@@ -2547,7 +2564,7 @@
   loadConfigStatus();
   setInterval(() => {
     loadConfigStatus();
-    if ((location.hash.replace("#", "") || "dashboard") === "dashboard") loadDashboard();
+    if (["dashboard", "neighbors"].includes(location.hash.replace("#", "") || "dashboard")) loadDashboard();
   }, 2000);
 </script>
 </body>

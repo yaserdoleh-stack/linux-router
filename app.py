@@ -2566,6 +2566,40 @@ async def get_dashboard_neighbors() -> list[dict[str, str]]:
     return sorted(latest_by_ip.values(), key=lambda n: (n["interface"], ipaddress.ip_address(n["ip"]).version, int(ipaddress.ip_address(n["ip"]))))
 
 
+async def get_wifi_station_interfaces() -> dict[str, list[str]]:
+    """Map associated station MACs to local AP interfaces, not client peers."""
+    try:
+        raw = await run_command("iw", "dev")
+    except (OSError, RuntimeError):
+        return {}
+    aps = set()
+    name = None
+    for line in raw.splitlines():
+        fields = line.strip().split()
+        if not fields:
+            continue
+        if fields[0] == "Interface":
+            name = fields[1] if len(fields) > 1 else None
+        elif fields[0].startswith("phy#"):
+            name = None
+        elif fields == ["type", "AP"] and name:
+            aps.add(name)
+    stations = {}
+    for name in sorted(aps):
+        try:
+            raw = await run_command("iw", "dev", name, "station", "dump")
+        except (OSError, RuntimeError):
+            continue
+        for match in re.finditer(r"^Station\s+([0-9a-fA-F:]{17})\s", raw, re.MULTILINE):
+            try:
+                mac = _canonical_mac(match.group(1))
+            except ValueError:
+                continue
+            if name not in stations.setdefault(mac, []):
+                stations[mac].append(name)
+    return stations
+
+
 async def get_dashboard_combined_neighbors() -> list[dict[str, str]]:
     """Combine kernel neighbors with committed, active Kea DHCP leases.
 
@@ -2630,6 +2664,11 @@ async def get_dashboard_combined_neighbors() -> list[dict[str, str]]:
         }
         neighbors.append(entry)
         by_ip.setdefault(ip, []).append(entry)
+    stations = await get_wifi_station_interfaces()
+    for neighbor in neighbors:
+        wifi = stations.get(str(neighbor.get("mac", "")).lower(), [])
+        if wifi:
+            neighbor["source"] += " + Wi-Fi (" + ", ".join(wifi) + ")"
     return sorted(neighbors, key=lambda n: (
         n["interface"], ipaddress.ip_address(n["ip"]).version,
         int(ipaddress.ip_address(n["ip"])), n["source"]

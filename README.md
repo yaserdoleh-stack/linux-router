@@ -14,6 +14,8 @@ Screenshots of the Router Manager web interface. Public WAN addresses shown in t
 
 ### Connected devices and neighbors
 
+Open **Dashboard → Neighbors** for the dedicated live ARP and DHCP client view. The main dashboard is under **Dashboard → Overview**. Wireless configuration is under **Network → Interfaces → Wireless**. The Neighbors Source column identifies associated local AP clients by MAC address using `iw`, for example `ARP + DHCP + Wi-Fi (wlan0)`. Devices behind external access points cannot be identified by this method. Screenshots below show the earlier layout.
+
 ![ARP neighbors and DHCP clients](screenshots/neighbors-1.png)
 
 ![Additional connected devices and recent events](screenshots/neighbors-2.png)
