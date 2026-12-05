@@ -787,9 +787,13 @@
       <button class="nav-item" data-page="routing">
         <span class="nav-icon">↝</span><span class="nav-label">Routing</span>
       </button>
-      <button class="nav-item" data-page="dhcp">
-        <span class="nav-icon">▣</span><span class="nav-label">DHCP</span>
+      <button class="nav-item nav-parent" id="dhcpNavToggle" type="button" aria-expanded="true" aria-controls="dhcpSubmenu">
+        <span class="nav-icon">▣</span><span class="nav-label">DHCP</span><span class="nav-chevron" aria-hidden="true">▾</span>
       </button>
+      <div class="nav-submenu" id="dhcpSubmenu">
+        <button class="nav-item nav-child" data-page="dhcp" type="button"><span class="nav-icon">⚙</span><span class="nav-label">Configuration</span></button>
+        <button class="nav-item nav-child" data-page="dhcp-leases" type="button"><span class="nav-icon">≡</span><span class="nav-label">Active Leases</span></button>
+      </div>
 
       <div class="nav-section">System</div>
       <button class="nav-item" data-page="logs">
@@ -1003,8 +1007,8 @@
         </div>
       </div>
 
-      <!-- DHCP -->
-      <div class="page" id="page-dhcp">
+      <!-- DHCP LEASES -->
+      <div class="page" id="page-dhcp-leases">
         <div class="grid" style="grid-template-columns:minmax(0,1fr)">
           <div class="card">
             <div class="card-header"><div><h2>Active DHCP Leases</h2><span>Kea memfile lease database</span></div><span class="badge" id="keaLeaseCount">0 leases</span></div>
@@ -1016,6 +1020,12 @@
             </div>
             <div class="card-body"><div class="muted" id="keaLeaseInfo" style="font-size:12px">Leases are read from /var/lib/kea/kea-leases4.csv.</div></div>
           </div>
+        </div>
+      </div>
+
+      <!-- DHCP CONFIGURATION -->
+      <div class="page" id="page-dhcp">
+        <div class="grid" style="grid-template-columns:minmax(0,1fr)">
           <div class="card">
             <div class="card-header">
               <div><h2>Kea DHCPv4 Server</h2><span>Configuration is staged in JSON; Apply Changes activates it</span></div>
@@ -1949,6 +1959,17 @@
         ? `${data.service} · ${data.service_enabled ? "enabled at boot" : "not enabled at boot"} · ${data.config_path}`
         : `Install the Kea DHCPv4 server package (for Debian/Ubuntu: kea-dhcp4-server) · expected config: ${data.config_path}`;
       document.getElementById("keaDraftInfo").textContent = data.pending ? "Draft differs from applied Kea configuration" : "Showing pending or last-applied configuration";
+    } catch (err) {
+      const status = document.getElementById("keaStatus");
+      status.textContent = "Unavailable";
+      status.className = "badge down";
+      showToast("Could not load Kea DHCP configuration: " + err.message);
+    }
+  }
+
+  async function loadDhcpLeases() {
+    try {
+      const data = await api("/api/dhcp");
       const leases = data.leases || [];
       document.getElementById("keaLeaseCount").textContent = `${leases.length} lease${leases.length === 1 ? "" : "s"}`;
       const body = document.querySelector("#keaLeasesTable tbody");
@@ -1957,10 +1978,8 @@
       `).join("") : '<tr><td colspan="5" class="mono">No active Kea leases found.</td></tr>';
       document.getElementById("keaLeaseInfo").textContent = `Lease database: ${data.config?.enabled ? "/var/lib/kea/kea-leases4.csv" : "DHCP disabled"}`;
     } catch (err) {
-      const status = document.getElementById("keaStatus");
-      status.textContent = "Unavailable";
-      status.className = "badge down";
-      showToast("Could not load Kea DHCP configuration: " + err.message);
+      document.getElementById("keaLeaseInfo").textContent = "Could not load active leases: " + err.message;
+      showToast("Could not load active leases: " + err.message);
     }
   }
 
@@ -1972,7 +1991,7 @@
     try {
       await api("/api/dhcp/lease-alias", {method: "PUT", body: JSON.stringify({mac, alias})});
       showToast(alias ? "Alias hostname saved" : "Alias hostname removed");
-      await loadDhcp();
+      await loadDhcpLeases();
     } catch (err) {
       showToast("Could not save alias: " + err.message);
     } finally {
@@ -2080,7 +2099,8 @@
     bridges: ["Bridges", "Linux bridge devices and member interfaces"],
     routing: ["Routing", "Kernel routing table and static routes"],
     firewall: ["Firewall", "Live nftables rules and chains"],
-    dhcp: ["DHCP", "DHCP server configuration and active leases"],
+    dhcp: ["DHCP Configuration", "Kea DHCP server configuration"],
+    "dhcp-leases": ["Active Leases", "Active Kea DHCP leases and hostname aliases"],
     vlans: ["VLANs", "802.1Q VLAN configuration"],
     floating: ["Floating IPs", "VRRP cluster virtual IP addresses"],
     logs: ["Logs", "System and network service logs"],
@@ -2089,7 +2109,8 @@
 
   const navGroups = [
     {toggle: document.getElementById("dashboardNavToggle"), submenu: document.getElementById("dashboardSubmenu"), pages: ["dashboard", "neighbors"]},
-    {toggle: document.getElementById("interfacesNavToggle"), submenu: document.getElementById("interfacesSubmenu"), pages: ["interfaces", "bridges", "vlans", "wireless"]}
+    {toggle: document.getElementById("interfacesNavToggle"), submenu: document.getElementById("interfacesSubmenu"), pages: ["interfaces", "bridges", "vlans", "wireless"]},
+    {toggle: document.getElementById("dhcpNavToggle"), submenu: document.getElementById("dhcpSubmenu"), pages: ["dhcp", "dhcp-leases"]}
   ];
   navGroups.forEach(({toggle, submenu}) => {
     toggle.addEventListener("click", () => {
@@ -2133,6 +2154,7 @@
     if (page === "vlans") loadVlans();
     if (page === "floating") loadFloatingIPs();
     if (page === "dhcp") loadDhcp();
+    if (page === "dhcp-leases") loadDhcpLeases();
     if (page === "logs") loadLogs();
   }
 
@@ -2549,6 +2571,7 @@
     if (page === "vlans") loadVlans();
     if (page === "floating") loadFloatingIPs();
     if (page === "dhcp") loadDhcp();
+    if (page === "dhcp-leases") loadDhcpLeases();
     if (page === "logs") loadLogs();
   }
 

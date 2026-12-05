@@ -196,6 +196,8 @@ You may use, modify, and redistribute this software under the terms of the GNU G
 
 ### DHCP lease alias hostnames
 
+Open **DHCP → Active Leases** to view leases independently of **DHCP → Configuration**.
+
 The Active DHCP Leases table provides an editable **Alias hostname** field for each
 active Kea lease. Enter a hostname and click **Save**; clear it and click **Save**
 to remove the alias. Aliases are stored immediately in
