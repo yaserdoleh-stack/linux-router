@@ -1073,7 +1073,7 @@
                   <span class="muted" id="keaDraftInfo" style="font-size:12px">Not yet saved</span>
                 </div>
               </form>
-              <p class="muted" style="font-size:12px;margin:14px 0 0">Saving updates the <code>pending</code> section in <code>/var/lib/router-manager/config.json</code>. The Apply Changes button validates the configuration with <code>kea-dhcp4 -t</code>, writes <code>/etc/kea/kea-dhcp4.conf</code>, and enables/restarts the Kea service. Undo Changes removes the pending section without changing the applied configuration. Disable any other DHCP server (such as dnsmasq DHCP) on this LAN first; multiple DHCP servers can issue conflicting leases.</p>
+              <p class="muted" style="font-size:12px;margin:14px 0 0">Saving updates the <code>pending</code> section in <code>/var/lib/router-manager/config.json</code>. The Apply Changes button validates the configuration with <code>kea-dhcp4 -t</code>, writes <code>/etc/kea/kea-dhcp4.conf</code>, and enables/restarts the Kea service. Undo Changes removes the pending section without changing the applied configuration. Disable any other DHCP server on this LAN first; multiple DHCP servers can issue conflicting leases.</p>
             </div>
           </div>
         </div>
@@ -1160,7 +1160,6 @@
               <option>kernel</option>
               <option>systemd-networkd</option>
               <option>nftables</option>
-              <option>dnsmasq</option>
             </select>
           </div>
           <button class="btn" onclick="showToast('Logs refreshed')">↻ Refresh</button>
@@ -1194,7 +1193,6 @@
             <div class="card-body">
               <div class="switch-row"><div><strong style="font-size:13px">systemd-networkd</strong></div><span class="badge up">RUNNING</span></div>
               <div class="switch-row"><div><strong style="font-size:13px">nftables</strong></div><span class="badge up">RUNNING</span></div>
-              <div class="switch-row"><div><strong style="font-size:13px">dnsmasq</strong></div><span class="badge up">RUNNING</span></div>
             </div>
           </div>
         </div>
