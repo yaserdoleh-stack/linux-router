@@ -1,5 +1,5 @@
 [Unit]
-Description=Router Manager Web Interface
+Description=Router Manager (native Rust)
 Wants=network-online.target
 After=network-online.target
 
@@ -8,11 +8,11 @@ Type=simple
 User=root
 Group=root
 WorkingDirectory=/usr/local/lib/router-manager
-ExecStart=/usr/bin/python3 -u /usr/local/lib/router-manager/app.py
+ExecStart=/usr/local/lib/router-manager/router-manager
+Environment=ROUTER_MANAGER_LISTEN=0.0.0.0:80
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=20
-Environment=PYTHONUNBUFFERED=1
+TimeoutStopSec=90
 StandardOutput=journal
 StandardError=journal
 

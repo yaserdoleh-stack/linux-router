@@ -1,6 +1,8 @@
 # Router Manager
 
-A web-based management interface for a Linux router, built with **FastAPI** and a lightweight HTML/JavaScript frontend. It provides monitoring and configuration workflows for network interfaces, bridges, VLANs, routing, Kea DHCPv4, and nftables.
+**Native Rust edition (0.2.0, source preview):** See [RUST-EDITION.md](RUST-EDITION.md) for architecture, migration, build instructions and verification limitations.
+
+A web-based Linux router manager with a Rust backend (Axum/Tokio) and the existing lightweight HTML/JavaScript frontend. Both monitoring and configuration are implemented in Rust. The runtime does not require Python or a separate configuration-engine service.
 
 > **Project status:** Experimental. Test changes from a local console before using on a production router. This application can modify networking and firewall settings and may interrupt remote access.
 
@@ -85,51 +87,50 @@ Open **Dashboard → Neighbors** for the dedicated live ARP and DHCP client view
 
 ## Requirements
 
-- A Linux distribution using **systemd** and **systemd-networkd** (primarily developed for Ubuntu).
-- Python 3 with `fastapi`, `uvicorn`, and `pydantic` available to the service's Python interpreter.
-- `iproute2` and `systemctl`.
-- `nftables` for firewall, NAT, and port forwarding management.
-- `conntrack` for the optional live Connections view.
-- Kea DHCPv4 server (`kea-dhcp4-server`) for DHCP features.
-- Root privileges for the current service configuration.
+- Linux using systemd and systemd-networkd.
+- A current stable Rust toolchain and Cargo to build from source; registry access for the initial build. A Rust compiler is not required at runtime.
+- iproute2, nftables, curl and systemctl.
+- conntrack for the Connections page.
+- Kea DHCPv4 for DHCP; compatible HA/hook libraries for optional clustering.
+- keepalived for VRRP; iw, hostapd and wpasupplicant for wireless features.
+- Root privileges for the installed management service.
 
-Install typical Ubuntu dependencies (package names may differ by release):
+Typical Debian/Ubuntu dependencies (package names may differ by release):
 
 ```bash
 sudo apt update
-sudo apt install python3 python3-fastapi python3-uvicorn python3-pydantic \
-  iproute2 nftables kea-dhcp4-server conntrack
+sudo apt install build-essential iproute2 nftables curl conntrack \
+  kea-dhcp4-server keepalived iw hostapd wpasupplicant
 ```
 
-If your distribution does not provide the Python packages, install them in an appropriate Python environment and update `ExecStart` in the systemd service accordingly.
+## Build and installation
 
-## Installation
-
-The included installer deploys the application to `/usr/local/lib/router-manager`, installs the systemd service, enables it at boot, and starts it.
+Build and run tests as an ordinary user with a current stable Rust toolchain.
+This source preview has **not been compiled or integration tested** in the
+authoring environment. Do not install if the build or tests fail. Use a
+disposable or spare router with console access first.
 
 ```bash
-unzip linux-router-no-ip-address.zip
-cd linux-router  # or the directory containing the extracted files
+unzip linux-router-native-rust.zip
+cd linux-router
+cargo test --manifest-path rust/Cargo.toml
+cargo build --release --manifest-path rust/Cargo.toml
 sudo bash install-router-manager-local.sh
 ```
 
-The installer expects the application files (including `app.py`, `connection_tracker.py`, `auth.py`, `setup-admin.py`, `login.html`, `index.html`, and the systemd service files) in the **same directory** as the installation script. If the ZIP extracts directly into your current directory, run the script there instead.
+The installer installs the Rust executable, UI and service files, retaining the
+existing data and authentication paths. It prompts for a password on first
+installation. No Python packages or Python service are needed. See
+[RUST-EDITION.md](RUST-EDITION.md) for backup and rollback details.
 
-The installer prompts for an administrator password (minimum 12 characters) on first installation. The login username is `admin`. To change the password and invalidate all active sessions:
+The login username is `admin`. Change the administrator password with:
 
 ```bash
-sudo python3 /usr/local/lib/router-manager/setup-admin.py
+sudo /usr/local/lib/router-manager/router-manager --set-password
 ```
 
-Authentication configuration is stored at `/var/lib/router-manager/auth.json` with restricted permissions. **Do not commit this file to GitHub.**
-
-Open the web interface at:
-
-```text
-http://ROUTER_IP/
-```
-
-The application listens on **TCP port 80**, on all IPv4 interfaces (`0.0.0.0`). Ensure that port 80 is not occupied by another service.
+Open `http://ROUTER_IP/` (TCP port 80). Restrict this unencrypted management
+listener to a trusted network. Do not expose it to the internet.
 
 ### Service management
 
@@ -137,34 +138,31 @@ The application listens on **TCP port 80**, on all IPv4 interfaces (`0.0.0.0`). 
 sudo systemctl status router-manager
 sudo systemctl restart router-manager
 sudo systemctl stop router-manager
-sudo systemctl enable router-manager
 sudo journalctl -u router-manager -f
 ```
 
-For manual troubleshooting:
-
-```bash
-cd /usr/local/lib/router-manager
-sudo python3 app.py
-```
-
-Stop the systemd service first if it is already using port 80.
+For manual troubleshooting, stop the service before running the binary in
+`/usr/local/lib/router-manager`.
 
 ## Configuration files
 
 | Path | Purpose |
 | --- | --- |
-| `/usr/local/lib/router-manager/app.py` | FastAPI backend |
+| `/usr/local/lib/router-manager/router-manager` | Native Rust executable |
 | `/usr/local/lib/router-manager/index.html` | Web UI |
-| `/etc/systemd/system/router-manager.service` | systemd startup service |
-| `/var/lib/router-manager/config.json` | Applied configuration and pending draft |
-| `/var/lib/router-manager/auth.json` | Administrator password hash and signing secret (private) |
+| `/etc/systemd/system/router-manager.service` | Main systemd service |
+| `/var/lib/router-manager/config.json` | Applied settings and pending draft |
+| `/var/lib/router-manager/auth.json` | Private administrator authentication data |
 | `/etc/systemd/network/` | systemd-networkd configuration |
 | `/etc/kea/kea-dhcp4.conf` | Kea DHCPv4 configuration |
 | `/etc/nftables.conf` | Main nftables configuration |
-| `/etc/nftables.d/router-manager.nft` | Router Manager-generated nftables rules |
+| `/etc/nftables.d/router-manager.nft` | Router Manager-owned nftables tables |
+| `/etc/router-manager/wireless/` | Wireless configuration |
+| `/etc/keepalived/router-manager-vrrp.conf` | VRRP configuration |
 
-At startup, the current implementation imports installed systemd-networkd configuration into `config.json` while retaining other stored settings. This **does not** mean every arbitrary networkd file or nftables rule is fully editable or deletable through the UI. Firewall configuration is primarily managed through Router Manager's own ruleset.
+Startup imports networkd files and preserves pending changes. Arbitrary
+networkd drop-ins, wildcard matches and externally managed firewall rules are
+not fully editable. Back up and review them before Apply.
 
 ## Making changes
 
