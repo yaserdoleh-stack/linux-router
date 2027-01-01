@@ -4,6 +4,8 @@
 
 A web-based Linux router manager with a Rust backend (Axum/Tokio) and the existing lightweight HTML/JavaScript frontend. Both monitoring and configuration are implemented in Rust. The runtime does not require Python or a separate configuration-engine service.
 
+**Development disclosure:** This project's source code was developed using OpenAI's ChatGPT, with human direction, feedback, and testing. AI-generated code should be reviewed and tested before production use.
+
 > **Project status:** Experimental. Test changes from a local console before using on a production router. This application can modify networking and firewall settings and may interrupt remote access.
 
 ## Screenshots
