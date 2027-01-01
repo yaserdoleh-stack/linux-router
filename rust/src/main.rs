@@ -1,4 +1,4 @@
-//! Native Rust Router Manager HTTP service; no Python engine.
+//! Native Rust Router Manager HTTPS service; no Python engine.
 mod auth;
 mod connections;
 mod monitor;
@@ -13,7 +13,7 @@ mod engine;
 use axum::{
     body::{to_bytes, Body},
     extract::{ConnectInfo, State},
-    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Uri},
     response::{Html, IntoResponse, Redirect, Response},
     Json, Router,
 };
@@ -21,12 +21,13 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::{HashMap, VecDeque},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, TcpListener},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, sync::Semaphore};
+use tokio::sync::Semaphore;
+use axum_server::tls_rustls::RustlsConfig;
 
 const INDEX: &str = include_str!("../../index.html");
 const LOGIN: &str = include_str!("../../login.html");
@@ -72,17 +73,38 @@ fn secure_headers(mut response:Response)->Response {
     ] {headers.insert(name,HeaderValue::from_static(value));}
     response
 }
-fn same_origin(method:&Method,headers:&HeaderMap,path:&str)->bool {
+// Compare the HTTPS origin, normalizing the default port. HTTP/2 may put
+// the authority in the request URI rather than a Host header.
+fn https_authority(raw: &str) -> Option<String> {
+    let authority = raw.parse::<axum::http::uri::Authority>().ok()?;
+    if authority.as_str().contains('@') { return None; }
+    let name = authority.as_str();
+    let name = if authority.port_u16() == Some(443) {
+        name.strip_suffix(":443").unwrap_or(name)
+    } else { name };
+    Some(name.to_ascii_lowercase())
+}
+fn same_origin(method:&Method,headers:&HeaderMap,uri:&Uri)->bool {
     if method==&Method::GET || method==&Method::HEAD || method==&Method::OPTIONS{return true;}
-    let Some(host)=headers.get(header::HOST).and_then(|v|v.to_str().ok()) else{return false;};
-    let origins=[format!("http://{host}"),format!("https://{host}")];
-    if let Some(origin)=headers.get(header::ORIGIN){
-        return origin.to_str().is_ok_and(|s|origins.iter().any(|o|o==s));
+    let host = headers.get(header::HOST).and_then(|v|v.to_str().ok()).and_then(https_authority);
+    let authority = uri.authority().and_then(|v|https_authority(v.as_str()));
+    if let (Some(a),Some(h)) = (&authority,&host) { if a != h { return false; } }
+    let Some(host) = authority.or(host) else { return false; };
+    if let Some(value)=headers.get(header::ORIGIN){
+        return value.to_str().ok().is_some_and(|s| {
+            let Some(raw)=s.strip_prefix("https://") else {return false;};
+            https_authority(raw).as_deref()==Some(host.as_str())
+        });
     }
     if let Some(referer)=headers.get(header::REFERER){
-        return referer.to_str().is_ok_and(|s|origins.iter().any(|o|s.starts_with(&format!("{o}/"))));
+        return referer.to_str().ok().and_then(|s|s.parse::<Uri>().ok()).is_some_and(|u|
+            u.scheme_str()==Some("https") && u.authority().and_then(|a|https_authority(a.as_str())).as_deref()==Some(host.as_str()));
     }
-    path=="/api/auth/login"
+    uri.path()=="/api/auth/login"
+}
+fn session_header(token:&str, age:u64)->Result<HeaderValue>{
+    HeaderValue::from_str(&format!("{}={}; Max-Age={}; Path=/; Secure; HttpOnly; SameSite=Strict",auth::COOKIE,token,age))
+        .map_err(|_|Error::internal("Unable to create cookie"))
 }
 fn session_cookie(headers:&HeaderMap)->&str{
     headers.get_all(header::COOKIE).iter().filter_map(|v|v.to_str().ok())
@@ -117,13 +139,12 @@ async fn login(state:&AppState,ip:IpAddr,req:Request<Body>)->Result<Response>{
     let token=auth::issue(&state.0.auth).ok_or_else(||Error::internal("Unable to create session"))?;
     state.0.attempts.lock().unwrap_or_else(|e|e.into_inner()).remove(&ip);
     let mut r=Json(json!({"ok":true})).into_response();
-    r.headers_mut().insert(header::SET_COOKIE,HeaderValue::from_str(&format!("{}={}; Max-Age={}; Path=/; HttpOnly; SameSite=Strict",auth::COOKIE,token,auth::TTL))
-        .map_err(|_|Error::internal("Unable to create cookie"))?);
+    r.headers_mut().insert(header::SET_COOKIE,session_header(&token,auth::TTL)?);
     Ok(r)
 }
 fn logout()->Response{
     let mut r=Json(json!({"ok":true})).into_response();
-    r.headers_mut().insert(header::SET_COOKIE,HeaderValue::from_static("router_manager_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"));
+    r.headers_mut().insert(header::SET_COOKIE,HeaderValue::from_static("__Host-router_manager_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict"));
     r
 }
 #[derive(Default,Deserialize)]
@@ -131,7 +152,7 @@ struct LogQuery{lines:Option<u32>}
 
 async fn dispatch_inner(state:&AppState,ip:IpAddr,req:Request<Body>)->Result<Response>{
     let method=req.method().clone();let path=req.uri().path().to_owned();
-    if !same_origin(&method,req.headers(),&path){
+    if !same_origin(&method,req.headers(),req.uri()){
         return Err(Error::new(StatusCode::FORBIDDEN,"Cross-origin requests are forbidden (Origin or Referer required)"));
     }
     // Only Kea's original read-only token-authenticated export is exempt.
@@ -183,7 +204,7 @@ async fn dispatch(State(state):State<AppState>,ConnectInfo(peer):ConnectInfo<Soc
 #[tokio::main]
 async fn main()->std::result::Result<(),Box<dyn std::error::Error>>{
     if std::env::args().any(|a|a=="--version"){println!("router-manager {} (native Rust)",env!("CARGO_PKG_VERSION"));return Ok(());}
-    let addr:SocketAddr=std::env::var("ROUTER_MANAGER_LISTEN").unwrap_or_else(|_|"0.0.0.0:80".to_owned()).parse()?;
+    let addr:SocketAddr=std::env::var("ROUTER_MANAGER_LISTEN").unwrap_or_else(|_|"0.0.0.0:443".to_owned()).parse()?;
     let auth=PathBuf::from(auth::AUTH_FILE);
     if std::env::args().any(|a|a=="--set-password"){
         let password=rpassword::prompt_password("New Router Manager password (12+ characters): ")?;
@@ -192,13 +213,22 @@ async fn main()->std::result::Result<(),Box<dyn std::error::Error>>{
         println!("Administrator password updated; previous sessions invalidated.");return Ok(());
     }
     if !auth.is_file(){return Err("Administrator password not configured; run router-manager --set-password first".into());}
+    // Explicitly select the ring provider for both server and HTTPS client.
+    // Never fall back to a plaintext listener if certificate loading fails.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let tls = RustlsConfig::from_pem_file(
+        "/etc/router-manager/tls/server.pem",
+        "/etc/router-manager/tls/server.key"
+    ).await?;
     let state=AppState::new(auth);
-    let listener=TcpListener::bind(addr).await?;
+    let listener=TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    let server=axum_server::from_tcp_rustls(listener,tls)?;
     engine::startup().await.map_err(|e|std::io::Error::other(e.message))?;
     tokio::spawn(engine::sync_loop(state.0.engine.clone()));
     let router=Router::new().fallback(dispatch).with_state(state);
-    eprintln!("Router Manager native Rust listening on {addr}");
-    axum::serve(listener,router.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    eprintln!("Router Manager native Rust HTTPS listening on {addr}");
+    server.serve(router.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
@@ -207,12 +237,32 @@ mod tests{
     use super::*;
     #[test]
     fn origin_validation(){
-        let mut h=HeaderMap::new();h.insert(header::HOST,HeaderValue::from_static("router.local"));
-        assert!(!same_origin(&Method::PUT,&h,"/api/config/apply"));
+        let uri:Uri="/api/config/apply".parse().unwrap();
+        let mut h=HeaderMap::new();h.insert(header::HOST,HeaderValue::from_static("router.local:443"));
+        assert!(!same_origin(&Method::PUT,&h,&uri));
+        h.insert(header::ORIGIN,HeaderValue::from_static("https://router.local"));
+        assert!(same_origin(&Method::PUT,&h,&uri));
         h.insert(header::ORIGIN,HeaderValue::from_static("http://router.local"));
-        assert!(same_origin(&Method::PUT,&h,"/api/config/apply"));
-        h.insert(header::ORIGIN,HeaderValue::from_static("http://other.local"));
-        assert!(!same_origin(&Method::PUT,&h,"/api/config/apply"));
+        assert!(!same_origin(&Method::PUT,&h,&uri));
+        h.insert(header::ORIGIN,HeaderValue::from_static("https://other.local"));
+        assert!(!same_origin(&Method::PUT,&h,&uri));
+        h.remove(header::ORIGIN);
+        h.insert(header::REFERER,HeaderValue::from_static("https://router.local:443/"));
+        assert!(same_origin(&Method::PUT,&h,&uri));
+        h.remove(header::HOST);
+        let h2:Uri="https://router.local/api/config/apply".parse().unwrap();
+        assert!(same_origin(&Method::PUT,&h,&h2));
+        h.insert(header::HOST,HeaderValue::from_static("other.local"));
+        assert!(!same_origin(&Method::PUT,&h,&h2));
+    }
+    #[test]
+    fn cookies_are_https_only(){
+        let cookie=session_header("test",auth::TTL).unwrap();
+        let cookie=cookie.to_str().unwrap();
+        assert!(cookie.starts_with("__Host-router_manager_session="));
+        assert!(cookie.contains("; Secure; HttpOnly; SameSite=Strict"));
+        let r=logout();
+        assert!(r.headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0; Path=/; Secure"));
     }
     #[tokio::test]
     async fn anonymous_requests_cannot_access_dashboard_or_apply() {
@@ -220,7 +270,7 @@ mod tests{
         let r=Request::builder().uri("/api/dashboard").body(Body::empty()).unwrap();
         assert_eq!(dispatch_inner(&state,"127.0.0.1".parse().unwrap(),r).await.err().unwrap().status,StatusCode::UNAUTHORIZED);
         let r=Request::builder().method(Method::POST).uri("/api/config/apply")
-            .header(header::HOST,"router.local").header(header::ORIGIN,"http://router.local").body(Body::empty()).unwrap();
+            .header(header::HOST,"router.local").header(header::ORIGIN,"https://router.local").body(Body::empty()).unwrap();
         assert_eq!(dispatch_inner(&state,"127.0.0.1".parse().unwrap(),r).await.err().unwrap().status,StatusCode::UNAUTHORIZED);
     }
 }

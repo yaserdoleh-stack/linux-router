@@ -1,4 +1,4 @@
-//! Kea DHCPv4 config, HA and token-authenticated HTTP synchronization.
+//! Kea DHCPv4 config, HA and token-authenticated HTTPS synchronization.
 use crate::{Error,Result,store::{self as s,Txn},monitor::{self as m,strval,array}};
 use serde_json::{json,Value};
 use ipnet::{IpNet,Ipv4Net};
@@ -184,11 +184,25 @@ pub fn export(root:&Value,auth:&str)->Result<Value>{
     if c["enabled"].as_bool()!=Some(true)||c["ha_enabled"].as_bool()!=Some(true)||backup(&c){return Err(Error::new(axum::http::StatusCode::CONFLICT,"This router is not an enabled HA primary"));}
     let shared=shared(&c);Ok(json!({"config":shared,"sha256":hash(&shared)}))
 }
+// Trust only the explicitly provisioned primary CA bundle. No public-root,
+// HTTP, proxy, redirect or invalid-certificate fallback is permitted.
+const PEER_CA:&str="/etc/router-manager/kea-sync-ca.pem";
+fn sync_client(ca:&[u8])->Result<reqwest::Client>{
+    let roots=reqwest::Certificate::from_pem_bundle(ca).map_err(|_|Error::bad("Invalid Kea primary CA certificate bundle"))?;
+    if roots.is_empty(){return Err(Error::bad("Empty Kea primary CA certificate bundle"));}
+    let mut builder=reqwest::Client::builder().https_only(true).tls_built_in_root_certs(false)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(8));
+    for root in roots{builder=builder.add_root_certificate(root);}
+    builder.build().map_err(s::io)
+}
 pub async fn fetch(c:&Value)->Result<Value>{
     let ip=ipv4(strval(c,"ha_peer_ip"))?;if !unicast(ip){return Err(Error::bad("Invalid primary address"));}
     let auth=token().ok_or_else(||Error::bad("Missing or invalid Kea sync token"))?;
-    let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(8)).build().map_err(s::io)?;
-    let mut r=client.get(format!("http://{ip}/api/kea/config/export")).bearer_auth(auth).send().await.map_err(|e|Error::unavailable(format!("Kea fetch failed: {e}")))?;
+    let ca=std::fs::read(PEER_CA).map_err(|_|Error::bad(format!("Install the primary router's verified CA certificate at {PEER_CA}")))?;
+    let client=sync_client(&ca)?;
+    let mut r=client.get(format!("https://{ip}/api/kea/config/export")).bearer_auth(auth).send().await
+        .map_err(|e|Error::unavailable(format!("Kea HTTPS fetch failed: {e}; check primary certificate, peer IP and TCP 443")))?;
     if r.status()!=reqwest::StatusCode::OK{return Err(Error::unavailable(format!("Primary export HTTP {}",r.status())));}
     let mut data=Vec::new();while let Some(chunk)=r.chunk().await.map_err(s::io)?{
         if data.len()+chunk.len()>256*1024{return Err(Error::bad("DHCP export too large"));}data.extend_from_slice(&chunk);
@@ -229,6 +243,7 @@ pub async fn page(root:&Value,sync:&Value)->Result<Value>{
  use super::*;
  fn sample()->Value{json!({"enabled":true,"interface":"lan0","subnet":"172.16.2.0/24","pool_start":"172.16.2.100","pool_end":"172.16.2.200","router":"172.16.2.254","ha_enabled":true,"ha_role":"backup","ha_peer_ip":"172.16.2.253","sync_interval":60})}
  #[test]fn ports_and_gateway(){let c=normalize(&sample()).unwrap();let doc=render(&c,Some(("172.16.2.252","lease.so","ha.so"))).unwrap();assert_eq!(doc["Dhcp4"]["control-socket"]["socket-port"],8001);assert_eq!(doc["Dhcp4"]["hooks-libraries"][1]["parameters"]["high-availability"][0]["peers"][0]["url"],"http://172.16.2.253:8000/");}
+ #[test]fn invalid_peer_ca_is_rejected(){assert!(sync_client(b"").is_err());assert!(sync_client(b"not a certificate").is_err());}
  #[test]fn overlap_invalid(){let mut c=sample();c["networks"]=json!([sample(),sample()]);assert!(normalize(&c).is_err());}
  #[test]fn sync_preserves_role(){let c=normalize(&sample()).unwrap();let mut p=c.clone();p["ha_role"]=json!("primary");p["pool_end"]=json!("172.16.2.199");let merged=merge(&c,&json!({"config":shared(&p)})).unwrap();assert!(backup(&merged));assert_eq!(merged["pool_end"],"172.16.2.199");}
 }

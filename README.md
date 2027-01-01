@@ -1,6 +1,6 @@
 # Router Manager
 
-**Native Rust edition (0.2.0, source preview):** See [RUST-EDITION.md](RUST-EDITION.md) for architecture, migration, build instructions and verification limitations.
+**Native Rust edition (0.2.1, source preview):** See [RUST-EDITION.md](RUST-EDITION.md) for architecture, migration, build instructions and verification limitations.
 
 A web-based Linux router manager with a Rust backend (Axum/Tokio) and the existing lightweight HTML/JavaScript frontend. Both monitoring and configuration are implemented in Rust. The runtime does not require Python or a separate configuration-engine service.
 
@@ -101,7 +101,7 @@ Typical Debian/Ubuntu dependencies (package names may differ by release):
 
 ```bash
 sudo apt update
-sudo apt install build-essential iproute2 nftables curl conntrack \
+sudo apt install build-essential iproute2 nftables curl openssl conntrack \
   kea-dhcp4-server keepalived iw hostapd wpasupplicant
 ```
 
@@ -131,8 +131,57 @@ The login username is `admin`. Change the administrator password with:
 sudo /usr/local/lib/router-manager/router-manager --set-password
 ```
 
-Open `http://ROUTER_IP/` (TCP port 80). Restrict this unencrypted management
-listener to a trusted network. Do not expose it to the internet.
+Open `https://ROUTER_IP/` (TCP 443). The previous port 80 management listener
+is disabled; there is no HTTP redirect or plaintext login. Existing passwords
+and config.json are preserved, but users must sign in again. See the certificate
+setup below before opening the page.
+
+### HTTPS certificate setup
+
+The installer creates a unique local CA and a one-year server certificate on
+first installation. It includes localhost, the router hostname/FQDN, and
+currently assigned global IPv4/IPv6 addresses as certificate identities.
+It keeps the existing certificate on subsequent installations.
+
+1. Using trusted local console access, obtain the **public CA** at
+   `/etc/router-manager/tls/ca.pem`. Confirm its fingerprint on the router:
+
+   ```bash
+   sudo openssl x509 -in /etc/router-manager/tls/ca.pem -noout -fingerprint -sha256
+   ```
+
+2. Transfer only that public CA certificate through a trusted channel to the
+   administrator's computer. Verify its fingerprint, then import it into the
+   appropriate trusted CA store for the browser/OS. Do not bypass certificate
+   warnings or trust certificates received from unknown sources.
+3. Browse to the router's IP address or hostname included in the certificate.
+
+Add extra DNS names or floating addresses **when first generating the
+certificate**, for example:
+
+```bash
+sudo ROUTER_MANAGER_TLS_EXTRA_SAN="DNS:router.example.lan,IP:172.16.2.254" bash install-router-manager-local.sh
+```
+
+For a custom certificate, provision `server.pem` (leaf and any intermediates),
+`server.key` (unencrypted PEM private key), and `ca.pem` (trusted public CA
+bundle) in `/etc/router-manager/tls/` before installing. Use
+`ROUTER_MANAGER_TLS_HEALTH_NAME=router.example.lan` when the certificate does
+not cover localhost; the installer validates the named certificate via a local
+loopback connection. All files are owned and protected by root; do not share
+the private key.
+
+Certificates are not automatically renewed. The generated CA signing key is
+discarded after first issuance. Before the generated certificate expires or if
+new addresses are needed, back up and move the existing TLS directory to a
+root-only location, then rerun the installer from the local console to create
+a new CA and certificate. Verify and distribute the new CA to administration
+clients and the DHCP backup, then remove the old CA from their trust stores.
+For custom certificates, renew using your certificate provider and restart
+Router Manager. Do not commit certificates, private keys, or HA tokens to Git.
+
+Limit TCP 443 to the management network and HA peer as appropriate. Check your
+existing firewall before installation; the installer does not open WAN ports.
 
 ### Service management
 
@@ -155,6 +204,10 @@ For manual troubleshooting, stop the service before running the binary in
 | `/etc/systemd/system/router-manager.service` | Main systemd service |
 | `/var/lib/router-manager/config.json` | Applied settings and pending draft |
 | `/var/lib/router-manager/auth.json` | Private administrator authentication data |
+| `/etc/router-manager/tls/server.pem` | HTTPS certificate/chain |
+| `/etc/router-manager/tls/server.key` | HTTPS private key (root only) |
+| `/etc/router-manager/tls/ca.pem` | Public CA certificate for management clients |
+| `/etc/router-manager/kea-sync-ca.pem` | Primary CA bundle (backup only) |
 | `/etc/systemd/network/` | systemd-networkd configuration |
 | `/etc/kea/kea-dhcp4.conf` | Kea DHCPv4 configuration |
 | `/etc/nftables.conf` | Main nftables configuration |
@@ -179,12 +232,12 @@ Configuration restore is staged first; it is not applied until **Apply Changes**
 
 ## Security
 
-**Do not expose this application to the public internet.** Login authentication is now required for the UI and API, but the service still runs as root and uses **unencrypted HTTP on port 80**. Passwords and session cookies are not protected against interception on the network. Use HTTPS through an authenticated reverse proxy, and restrict access to a trusted management network.
+**Do not expose this application to the public internet.** The UI and configuration API use HTTPS with TLS 1.2/1.3 and secure session cookies. Encryption does not make this root service safe for public exposure. Use a verified CA/certificate and restrict access to a trusted management network.
 
 Recommended precautions:
 
 - Restrict access to a trusted management network using an independent firewall policy.
-- Use an authenticated HTTPS reverse proxy before allowing access from other networks.
+- Verify and trust the correct management CA and require the certificate to match the router address.
 - Do not expose the service on the WAN interface.
 - Back up `/etc/systemd/network/`, `/etc/nftables.conf`, `/etc/kea/`, and `/var/lib/router-manager/config.json` before making major changes.
 - Keep an out-of-band or local console available when applying network and firewall changes.
@@ -198,10 +251,10 @@ sudo systemctl status router-manager
 sudo journalctl -u router-manager -n 100 --no-pager
 ```
 
-**Port 80 is in use:**
+**Port 443 is in use:**
 
 ```bash
-sudo ss -ltnp '( sport = :80 )'
+sudo ss -ltnp '( sport = :443 )'
 ```
 
 **Firewall apply fails:** Confirm `nft` is installed, inspect the generated configuration, and check syntax without loading rules:
@@ -325,13 +378,12 @@ Kea logs and HA state before relying on failover. The feature is not tested
 against a live Kea installation and may require changes for your Kea version.
 
 The HA endpoint is selected at Apply/startup; changing interface addresses
-requires regenerating the Kea configuration. No automatic cross-router
-synchronization of DHCP configuration is provided: configure both nodes.
+requires regenerating the Kea configuration. Kea HA lease replication and Router Manager configuration synchronization are separate mechanisms; see below.
 
-## Optional Kea HA DHCP configuration HTTP pull
+## Optional Kea HA DHCP configuration HTTPS pull
 
-See `HTTP-KEA-SYNC.md`. The HA backup pulls shared Kea DHCP settings from the HA primary every 60 seconds by default. Local interface, HA role, HA peer IP and sync settings are preserved. The primary exports only shared DHCP settings via a bearer-token-protected read-only HTTP endpoint. A candidate is validated before activation, with best-effort rollback if service activation fails. Plain HTTP is **not encrypted or tamper-resistant**; use only on an isolated trusted management network, restrict TCP 80 to known peers, and prefer HTTPS if network trust cannot be guaranteed. Never expose this endpoint to the internet.
+See `HTTP-KEA-SYNC.md`. The HA backup pulls shared Kea DHCP settings from the HA primary every 60 seconds by default. Local interface, HA role, HA peer IP and sync settings are preserved. The primary exports only shared DHCP settings via a bearer-token-protected read-only HTTPS endpoint on TCP 443. The backup must trust the primary CA and verify its permanent IPv4 identity. A candidate is validated before activation, with best-effort rollback if service activation fails. Restrict TCP 443 to known peers and administrators; never expose this endpoint to the internet.
 
-### Automatic HTTP pull on HA backup
+### Automatic HTTPS pull on HA backup
 
-When Kea HA is enabled with Backup role, Router Manager automatically polls the primary permanent IPv4 from the existing HA peer setting every 60 seconds. There is no separate HTTP sync checkbox or address field. Set up the shared bearer token as described in `HTTP-KEA-SYNC.md`. HTTP is plaintext and must be confined to a trusted management network.
+When Kea HA is enabled with Backup role, Router Manager automatically polls the primary permanent IPv4 from the existing HA peer setting every 60 seconds. There is no separate sync checkbox or address field. Set up the shared bearer token and primary CA bundle as described in `HTTP-KEA-SYNC.md`. The backup rejects untrusted or mismatched certificates and never falls back to HTTP. Kea’s independent ports 8000 and 8001 remain unchanged.

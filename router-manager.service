@@ -9,7 +9,7 @@ User=root
 Group=root
 WorkingDirectory=/usr/local/lib/router-manager
 ExecStart=/usr/local/lib/router-manager/router-manager
-Environment=ROUTER_MANAGER_LISTEN=0.0.0.0:80
+Environment=ROUTER_MANAGER_LISTEN=0.0.0.0:443
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=90

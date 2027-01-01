@@ -1,4 +1,4 @@
-# Router Manager — native Rust edition (0.2.0)
+# Router Manager — native Rust edition (0.2.1)
 
 This source release replaces the compatibility engine with native Rust.
 A single executable serves the existing web UI and configuration API.
@@ -9,13 +9,13 @@ compatibility service in the source package or new runtime service.
 
 | Rust module | Responsibility |
 |---|---|
-| main, auth | Axum server, sessions, request authorization, password setup |
+| main, auth | Axum/rustls HTTPS server, sessions, request authorization, password setup |
 | monitor, connections | Interfaces, counters, logs, neighbors, leases, connection tracking |
 | store | JSON staging, persistence, atomic file writes, rollback snapshots |
 | engine | API dispatch, staged changes, Apply/Discard, restore, startup, HA polling |
 | network | systemd-networkd files, addresses, bridge/VLAN membership and routes |
 | firewall | Managed nftables rules, NAT and port forwarding |
-| kea | DHCPv4 networks, reservations, lease display, HA and HTTP synchronization |
+| kea | DHCPv4 networks, reservations, lease display, HA and HTTPS synchronization |
 | wireless | Client/AP configuration, networking modes and service lifecycle |
 | vrrp | Keepalived configuration and floating addresses |
 
@@ -62,7 +62,7 @@ sudo journalctl -u router-manager.service -n 100 --no-pager
 The installer preserves existing config.json and auth.json paths and password
 hash format, installs the executable under /usr/local/lib/router-manager and
 disables/removes the previous private configuration service unit. The runtime
-uses the existing port 80 and admin login. Previous program files and units
+uses HTTPS port 443 and the existing administrator password. Previous HTTP sessions are invalidated. The installer generates a local CA and certificate if needed, or retains a valid custom certificate. See README.md for certificate trust and rotation. Previous program files and units
 are backed up under /var/lib/router-manager/native-install-backup.*; obsolete
 interpreter application files are removed from the installed directory after
 startup succeeds. The installer attempts to restore the prior application if
@@ -84,18 +84,18 @@ already made by startup. Keep a system configuration backup and a console.
   The HA address is derived from the local DHCP interface permanent address.
   Apply newly assigned local HA interface addresses before enabling HA.
   Backup synchronization preserves local settings and uses the existing
-  authenticated HTTP pull design. Plain HTTP is not encrypted.
+  authenticated HTTPS pull on 443 with verification of the primary CA and IP identity. Kea’s own HA/control traffic on 8000/8001 remains HTTP and must be independently firewalled.
 - Wireless operation depends on driver capabilities, regulatory settings,
   automatic channel selection and four-address support for client bridges.
   Six-GHz AP operation remains unsupported; client mode scans available bands.
-- Management is still a root service with unencrypted HTTP. Limit access to
+- Management is still a root service despite HTTPS. Limit access to
   a trusted management network. Do not expose it directly to the WAN.
 - The nine existing example screenshots are retained; they are not screenshots
   of this new binary running.
 
 ## Integration checklist
 
-1. Verify login, session rejection and password change.
+1. Verify HTTPS with the trusted CA, reject untrusted/mismatched certificates, and verify secure-cookie login, legacy session rejection and password change. Confirm the application does not listen on port 80.
 2. Compare dashboard, lease, neighbor, connection and interface data with the
    previous version.
 3. Stage/discard and apply changes to a test Ethernet interface, bridge and
