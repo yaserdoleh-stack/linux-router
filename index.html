@@ -759,6 +759,7 @@
       <div class="nav-submenu" id="dashboardSubmenu">
         <button class="nav-item nav-child active" data-page="dashboard" type="button" aria-label="Overview"><span class="nav-icon">▥</span><span class="nav-label">Overview</span></button>
         <button class="nav-item nav-child" data-page="neighbors" type="button" aria-label="Neighbors"><span class="nav-icon">♧</span><span class="nav-label">Neighbors</span></button>
+        <button class="nav-item nav-child" data-page="connections" type="button" aria-label="Connections"><span class="nav-icon">⇄</span><span class="nav-label">Connections</span></button>
       </div>
       <div class="nav-section">Network</div>
       <button class="nav-item nav-parent" id="interfacesNavToggle" type="button" aria-expanded="true" aria-controls="interfacesSubmenu">
@@ -923,6 +924,40 @@
           <div id="dashboardNeighbors"><div class="iface-meta">Loading neighbors…</div></div>
         </div>
 
+      </div>
+
+      <!-- CONNECTIONS -->
+      <div class="page" id="page-connections">
+        <div class="toolbar" style="flex-wrap:wrap">
+          <div class="toolbar-left" style="flex-wrap:wrap">
+            <label>Interface <select id="connectionInterface" style="max-width:min(360px,65vw)" aria-label="LAN interface" onchange="changeConnectionInterface()"><option value="">Select interface</option></select></label>
+            <label>Source device <select id="connectionClient" style="max-width:min(360px,65vw)" aria-label="Source device" onchange="changeConnectionClient()"><option value="">All devices</option></select></label>
+            <button class="btn" type="button" onclick="loadConnections(true)">↻ Refresh</button>
+            <label><input type="checkbox" id="connectionAutoRefresh" checked> Auto-refresh (5s)</label>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <div><h2>Connections</h2><span id="connectionSummary">Live kernel connection tracking</span></div>
+            <span id="connectionUpdated"></span>
+          </div>
+          <div class="card-body">
+            <div class="muted" id="connectionStatus" role="status" style="margin-bottom:12px">Loading connections…</div>
+            <div id="connectionWarning" role="alert" style="color:#ff9aa6;white-space:pre-wrap;margin-bottom:12px" hidden></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Source IP</th><th>Device</th><th>MAC Address</th><th>Source Port</th><th>Destination IP</th><th>Destination Port</th><th>Protocol</th><th>State</th><th>Remaining Timeout</th><th>Sent</th><th>Received</th></tr></thead>
+              <tbody id="connectionRows"><tr><td colspan="11">Loading connections…</td></tr></tbody>
+            </table></div>
+            <div class="toolbar" style="margin-top:14px;margin-bottom:0;flex-wrap:wrap">
+              <span class="muted" id="connectionPageInfo"></span>
+              <div class="toolbar-right">
+                <button class="btn" id="connectionPrev" type="button" onclick="stepConnectionPage(-1)" disabled>Previous</button>
+                <button class="btn" id="connectionNext" type="button" onclick="stepConnectionPage(1)" disabled>Next</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="muted" style="font-size:12px;margin-top:12px">Source interface is inferred from the original source IP and live connected subnets. Only connections tracked by this router are shown; same-network traffic that never reaches its connection tracker is not visible. Byte counters are shown when available.</p>
       </div>
 
       <!-- INTERFACES -->
@@ -2091,9 +2126,133 @@
     } catch (err) { showToast('VRRP apply failed: ' + err.message); }
   }
 
+  // LAN session snapshots are read-only and loaded only on their own page.
+  let connectionData = null;
+  let connectionPage = 0;
+  let connectionRequest = null;
+  const CONNECTION_PAGE_SIZE = 100;
+
+  function changeConnectionInterface() {
+    document.getElementById("connectionClient").value = "";
+    connectionPage = 0;
+    connectionData = null;
+    renderConnectionRows();
+    loadConnections(true);
+  }
+
+  function changeConnectionClient() {
+    connectionPage = 0;
+    connectionData = null;
+    renderConnectionRows();
+    loadConnections(true);
+  }
+
+  function connectionBytes(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
+    let n = Number(value), unit = 0;
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    while (n >= 1024 && unit < units.length - 1) { n /= 1024; unit++; }
+    return (unit ? n.toFixed(1) : String(n)) + " " + units[unit];
+  }
+
+  function stepConnectionPage(direction) {
+    connectionPage += direction;
+    renderConnectionRows();
+  }
+
+  function renderConnectionRows() {
+    const rows = connectionData?.connections || [];
+    const pages = Math.max(1, Math.ceil(rows.length / CONNECTION_PAGE_SIZE));
+    connectionPage = Math.max(0, Math.min(pages - 1, connectionPage));
+    const start = connectionPage * CONNECTION_PAGE_SIZE;
+    const fmt = value => escapeHtml(value === null || value === undefined || value === "" ? "—" : String(value));
+    document.getElementById("connectionRows").innerHTML = rows.slice(start, start + CONNECTION_PAGE_SIZE).map(row => `
+      <tr>
+        <td class="mono">${fmt(row.source_ip)}</td>
+        <td title="${fmt(row.hostname)}">${fmt(row.alias_hostname || row.hostname)}</td>
+        <td class="mono">${fmt(row.mac)}</td>
+        <td class="mono">${fmt(row.source_port)}</td>
+        <td class="mono">${fmt(row.destination_ip)}</td>
+        <td class="mono">${fmt(row.destination_port)}</td>
+        <td>${fmt(row.protocol)}</td><td>${fmt(row.state)}</td>
+        <td>${row.timeout_seconds == null ? "—" : fmt(row.timeout_seconds + " s")}</td>
+        <td>${fmt(connectionBytes(row.original_bytes))}</td>
+        <td>${fmt(connectionBytes(row.reply_bytes))}</td>
+      </tr>`).join("") || '<tr><td colspan="11">' +
+      (connectionData?.available ? "No matching active connections." : "No connection data available.") + '</td></tr>';
+    document.getElementById("connectionPageInfo").textContent = rows.length
+      ? `Showing ${start + 1}–${Math.min(start + CONNECTION_PAGE_SIZE, rows.length)} of ${rows.length} returned connections` : "";
+    document.getElementById("connectionPrev").disabled = connectionPage === 0;
+    document.getElementById("connectionNext").disabled = connectionPage >= pages - 1;
+  }
+
+  async function loadConnections(force = false) {
+    if (connectionRequest) {
+      if (!force) return;
+      connectionRequest.abort();
+    }
+    const request = new AbortController();
+    connectionRequest = request;
+    const iface = document.getElementById("connectionInterface");
+    const device = document.getElementById("connectionClient");
+    const status = document.getElementById("connectionStatus");
+    const warning = document.getElementById("connectionWarning");
+    const summary = document.getElementById("connectionSummary");
+    const updated = document.getElementById("connectionUpdated");
+    const query = new URLSearchParams({interface: iface.value, device: device.value});
+    if (force) status.textContent = "Refreshing…";
+    try {
+      const data = await api("/api/connections?" + query.toString(), {signal: request.signal});
+      if (connectionRequest !== request) return;
+      connectionData = data;
+      const options = (data.interfaces || []).map(item =>
+        new Option(item.name + " (" + item.networks.join(", ") + ")", item.name));
+      iface.replaceChildren(new Option("Select interface", ""), ...options);
+      iface.value = data.interface || "";
+      const activeClient = data.device || "";
+      const clients = (data.devices || []).map(item => {
+        const name = item.alias_hostname || item.hostname;
+        const addresses = (item.ips || [item.ip]).join(", ");
+        const label = [name, item.mac, addresses].filter(Boolean).join(" — ");
+        return new Option(label + " (" + item.connection_count + ")", item.device_id);
+      });
+      const activeLabel = clients.find(option => option.value === activeClient)?.text
+        || activeClient.replace(/^(mac|ip):/, "");
+      if (activeClient && !clients.some(option => option.value === activeClient))
+        clients.push(new Option(activeLabel + (data.matching_connections ? " (source IP filter)" : " (no tracked connections)"), activeClient));
+      device.replaceChildren(new Option("All devices", ""), ...clients);
+      device.value = activeClient;
+      device.disabled = !data.interface || !data.available;
+      warning.textContent = (data.warnings || []).join("\n");
+      warning.hidden = !warning.textContent;
+      summary.textContent = data.available
+        ? `${data.devices.length} source devices · ${data.total_connections} tracked connections`
+        : "Live kernel connection tracking";
+      status.textContent = !data.interface ? "Select the LAN interface to monitor."
+        : !data.available ? "Connection tracking is unavailable."
+        : (activeClient ? `${data.matching_connections} connections from ${activeLabel}.` : `${data.matching_connections} active tracked connections.`) +
+          (data.truncated ? " Result limit reached; select an individual device to narrow the results." : "") +
+          (warning.hidden ? "" : " Partial snapshot: one address family is unavailable.");
+      updated.textContent = data.available ? "Refreshed " + new Date(data.sampled_at * 1000).toLocaleTimeString() : "";
+      renderConnectionRows();
+    } catch (err) {
+      if (request.signal.aborted || connectionRequest !== request) return;
+      connectionData = null;
+      summary.textContent = "Connection tracking unavailable";
+      updated.textContent = "";
+      status.textContent = "Could not refresh the connection table.";
+      warning.textContent = err.message;
+      warning.hidden = false;
+      renderConnectionRows();
+    } finally {
+      if (connectionRequest === request) connectionRequest = null;
+    }
+  }
+
   const pageInfo = {
     dashboard: ["Dashboard", "Router overview and live network status"],
     neighbors: ["Neighbors", "Live ARP neighbors and active Kea DHCP leases"],
+    connections: ["Connections", "Live sessions initiated by devices on the selected LAN interface"],
     interfaces: ["Physical Interfaces", "Physical Ethernet and other Linux interfaces"],
     wireless: ["Wireless", "Linux wireless network interfaces"],
     bridges: ["Bridges", "Linux bridge devices and member interfaces"],
@@ -2108,7 +2267,7 @@
   };
 
   const navGroups = [
-    {toggle: document.getElementById("dashboardNavToggle"), submenu: document.getElementById("dashboardSubmenu"), pages: ["dashboard", "neighbors"]},
+    {toggle: document.getElementById("dashboardNavToggle"), submenu: document.getElementById("dashboardSubmenu"), pages: ["dashboard", "neighbors", "connections"]},
     {toggle: document.getElementById("interfacesNavToggle"), submenu: document.getElementById("interfacesSubmenu"), pages: ["interfaces", "bridges", "vlans", "wireless"]},
     {toggle: document.getElementById("dhcpNavToggle"), submenu: document.getElementById("dhcpSubmenu"), pages: ["dhcp", "dhcp-leases"]}
   ];
@@ -2146,6 +2305,7 @@
 
     history.replaceState(null, "", "#" + page);
     if (["dashboard", "neighbors"].includes(page)) loadDashboard();
+    if (page === "connections") loadConnections(true);
     if (page === "interfaces") loadInterfaces();
     if (page === "wireless") loadWireless();
     if (page === "bridges") loadBridges();
@@ -2313,19 +2473,20 @@
     return `<div class="form-group"><label>${label}</label><input class="input" id="cfg_${id}" type="${type}" value="${escapeHtml(value ?? "")}" ${extra}></div>`;
   }
 
-  function addressFields(mode, addressMode="static", address="") {
-    return `<div class="form-group"><label>IPv4 configuration</label><select class="input" id="cfg_address_mode" onchange="toggleAddressField()"><option value="dhcp" ${addressMode === "dhcp" ? "selected" : ""}>DHCP</option><option value="static" ${addressMode !== "dhcp" ? "selected" : ""}>Static IP</option></select></div>` +
+  function addressFields(mode, addressMode="static", address="", allowNone=true) {
+    return `<div class="form-group"><label>IP configuration</label><select class="input" id="cfg_address_mode" onchange="toggleAddressField()"><option value="dhcp" ${addressMode === "dhcp" ? "selected" : ""}>DHCP</option><option value="static" ${addressMode === "static" ? "selected" : ""}>Static IP</option>${allowNone ? `<option value="none" ${addressMode === "none" ? "selected" : ""}>No IP address</option>` : ""}</select></div>` +
       field("Static IPv4 address / CIDR", "address", address || "", "text", `placeholder="192.168.1.1/24"`) +
       `<div class="form-help" id="cfg_address_help">Enter an IPv4 address including CIDR, for example 192.168.1.1/24.</div>`;
   }
 
   function additionalAddressFields() {
-    return `<div class="form-group"><label>Additional IP addresses (one CIDR per line)</label><textarea class="input" id="cfg_additional_addresses" rows="4" placeholder="192.168.10.1/24\n2001:db8::1/64"></textarea><small>Each address is written as a separate Address= entry. Removing a line removes that address from the staged configuration.</small></div>`;
+    return `<div class="form-group"><label>Additional static IP addresses (one CIDR per line)</label><textarea class="input" id="cfg_additional_addresses" rows="4" placeholder="192.168.10.1/24\n2001:db8::1/64"></textarea><small>Works with DHCP or Static IP. These addresses are configured in addition to the DHCP lease or primary static IP. Remove a line to remove that static address.</small></div>`;
   }
 
-  async function loadAdditionalAddresses(kind, name) {
-    const data = await api("/api/" + kind + "/" + encodeURIComponent(name) + "/addresses");
-    document.getElementById("cfg_additional_addresses").value = (data.additional_addresses || []).join("\n");
+  function configuredAddresses() {
+    const mode = cfg("address_mode");
+    return {address_mode:mode, address:mode === "static" ? cfg("address") || null : null,
+            additional_addresses:mode === "none" ? [] : cfg("additional_addresses").split(/\r?\n/).map(x=>x.trim()).filter(Boolean)};
   }
 
   function toggleAddressField() {
@@ -2333,10 +2494,17 @@
     const input = document.getElementById("cfg_address");
     const help = document.getElementById("cfg_address_help");
     if (!input) return;
-    input.disabled = mode === "dhcp";
+    input.disabled = mode !== "static";
     input.required = mode === "static";
-    input.style.opacity = mode === "dhcp" ? ".55" : "1";
-    if (help) help.textContent = mode === "dhcp" ? "The interface will obtain an IPv4 address from DHCP." : "Enter an IPv4 address including CIDR, for example 192.168.1.1/24.";
+    input.style.opacity = mode !== "static" ? ".55" : "1";
+    const extra = document.getElementById("cfg_additional_addresses");
+    if (extra) {
+      extra.disabled = mode === "none";
+      extra.style.opacity = mode === "none" ? ".55" : "1";
+    }
+    if (help) help.textContent = mode === "none"
+      ? "All configured IP addresses will be removed and automatic IP addressing disabled when you Apply Changes. The interface will remain available for Layer 2 traffic."
+      : mode === "dhcp" ? "The interface will obtain an IPv4 address from DHCP." : "Enter an IPv4 address including CIDR, for example 192.168.1.1/24.";
   }
 
   async function getAvailableInterfaces(kind, current=[]) {
@@ -2371,8 +2539,8 @@
     document.getElementById("modalTitle").textContent = mode === "bridge" ? "Add Bridge" : "Add VLAN";
     const fields = document.getElementById("configFields");
     const items = mode === "bridge" ? await getAvailableInterfaces("bridge-member") : await getAvailableInterfaces("vlan-parent");
-    if (mode === "bridge") fields.innerHTML = field("Name", "name") + `<div class="form-group"><label>STP</label><select class="input" id="cfg_stp"><option value="false">Disabled</option><option value="true">Enabled</option></select></div>` + interfaceMultiSelect(items) + addressFields("bridge");
-    if (mode === "vlan") fields.innerHTML = field("Name", "name") + interfaceSelect(items) + field("VLAN ID", "vlan_id", "12", "number") + field("MTU", "mtu", "1500", "number") + addressFields("vlan");
+    if (mode === "bridge") fields.innerHTML = field("Name", "name") + `<div class="form-group"><label>STP</label><select class="input" id="cfg_stp"><option value="false">Disabled</option><option value="true">Enabled</option></select></div>` + interfaceMultiSelect(items) + addressFields("bridge") + additionalAddressFields();
+    if (mode === "vlan") fields.innerHTML = field("Name", "name") + interfaceSelect(items) + field("VLAN ID", "vlan_id", "12", "number") + field("MTU", "mtu", "1500", "number") + addressFields("vlan") + additionalAddressFields();
     document.getElementById("configModal").classList.add("show");
     toggleAddressField();
   }
@@ -2384,11 +2552,10 @@
       document.getElementById("configName").value = name;
       document.getElementById("modalTitle").textContent = "Edit Interface — " + name;
       const addressData = await api("/api/interfaces/" + encodeURIComponent(name) + "/addresses");
-      const primary = addressData.primary || data.addresses?.find(x => x.indexOf(":") < 0) || "";
-      const isDhcp = data.address_mode === "dhcp" || (data.address_mode !== "static" && !primary);
-      document.getElementById("configFields").innerHTML = addressFields("interface", isDhcp ? "dhcp" : "static", primary) + `<div class="form-group"><label>Additional IP addresses (one CIDR per line)</label><textarea class="input" id="cfg_additional_addresses" rows="4" placeholder="172.16.2.10/24\n172.16.2.11/24"></textarea><small>These are persistent systemd-networkd addresses. Remove a line to delete that additional address.</small></div>` + field("MTU", "mtu", data.mtu ?? 1500, "number") + `<div class="form-group"><label>State</label><select class="input" id="cfg_state"><option value="">Keep current</option><option value="up">Up</option><option value="down">Down</option></select></div>`;
-      toggleAddressField();
+      const primary = addressData.primary || "";
+      document.getElementById("configFields").innerHTML = addressFields("interface", addressData.address_mode, primary, name !== "lo") + additionalAddressFields() + field("MTU", "mtu", data.mtu ?? 1500, "number") + `<div class="form-group"><label>State</label><select class="input" id="cfg_state"><option value="">Keep current</option><option value="up">Up</option><option value="down">Down</option></select></div>`;
       document.getElementById("cfg_additional_addresses").value = (addressData.additional_addresses || []).join("\n");
+      toggleAddressField();
       document.getElementById("configModal").classList.add("show");
     } catch (err) { showToast("Interface lookup failed: " + err.message); }
   }
@@ -2407,7 +2574,7 @@
         field("SSID", "wifi_ssid", data.ssid || "") +
         `<div class="form-group"><label>WPA2 password</label><input class="input" type="password" id="cfg_wifi_password" autocomplete="new-password" placeholder="${data.password_configured ? 'Leave blank to keep current password' : '8–63 ASCII characters'}"><small>WPA2-Personal; password is not returned by the API.</small></div>` +
         `<div class="form-group" id="wifi_network"><label>Add to bridge</label><select class="input" id="cfg_wifi_bridge" onchange="toggleWirelessMode()"><option value="">No bridge (configure IP on wireless interface)</option>${bridges.map(b => `<option value="${escapeHtml(b.name)}" ${data.bridge === b.name ? 'selected' : ''}>${escapeHtml(b.name)}</option>`).join('')}</select><small>When bridged, DHCP/static IP belongs on the bridge, not the wireless interface. Client bridging additionally requires upstream Wi-Fi 4-address/WDS support; AP bridging does not.</small></div>` +
-        `<div class="form-group" id="wifi_address"><label>IPv4 configuration</label><select class="input" id="cfg_wifi_address_mode" onchange="toggleWirelessMode()"><option value="dhcp" ${data.address_mode === 'dhcp' ? 'selected' : ''}>DHCP</option><option value="static" ${data.address_mode === 'static' ? 'selected' : ''}>Static IP</option><option value="none" ${data.address_mode === 'none' ? 'selected' : ''}>No IPv4 address</option></select></div>` +
+        `<div class="form-group" id="wifi_address"><label>IP configuration</label><select class="input" id="cfg_wifi_address_mode" onchange="toggleWirelessMode()"><option value="dhcp" ${data.address_mode === 'dhcp' ? 'selected' : ''}>DHCP</option><option value="static" ${data.address_mode === 'static' ? 'selected' : ''}>Static IP</option><option value="none" ${data.address_mode === 'none' ? 'selected' : ''}>No IP address</option></select><small>No IP address disables DHCP and automatic IPv6 addressing.</small></div>` +
         `<div id="wifi_static">${field("Static IPv4 (CIDR)", "wifi_address", data.address || "")}${field("Default gateway (optional)", "wifi_gateway", data.gateway || "")}${field("DNS servers (space-separated, optional)", "wifi_dns", data.dns || "")}</div>` +
         `<div class="form-group" id="wifi_band_group"><label>Frequency band</label><select class="input" id="cfg_wifi_band" onchange="updateWirelessChannels()"><option value="2.4" ${data.band === '2.4' || !data.band ? 'selected' : ''}>2.4 GHz</option><option value="5" ${data.band === '5' ? 'selected' : ''}>5 GHz</option><option value="6" ${data.band === '6' ? 'selected' : ''}>6 GHz</option></select></div>` +
         `<div class="form-group" id="wifi_channel_group"><label>AP channel</label><select class="input" id="cfg_wifi_channel"></select><small id="wifi_band_note"></small></div>`;
@@ -2448,16 +2615,18 @@
   }
 
   async function editBridge(name) {
-    const data = (await api("/api/bridges")).find(x => x.name === name);
-    if (!data) return showToast("Bridge not found");
-    const ipv4 = (data.addresses || []).find(x => x.indexOf(".") >= 0) || "";
-    document.getElementById("configMode").value = "edit-bridge"; document.getElementById("configName").value = name;
-    document.getElementById("modalTitle").textContent = "Edit Bridge — " + name;
-    const items = await getAvailableInterfaces("bridge-member", data.members || []);
-    document.getElementById("configFields").innerHTML = `<div class="form-group"><label>STP</label><select class="input" id="cfg_stp"><option value="${data.stp_enabled ? "true" : "false"}">${data.stp_enabled ? "Enabled" : "Disabled"}</option><option value="${data.stp_enabled ? "false" : "true"}">${data.stp_enabled ? "Disabled" : "Enabled"}</option></select></div>` + interfaceMultiSelect(items, data.members || []) + addressFields("bridge", ipv4 ? "static" : "static", ipv4) + additionalAddressFields();
-    document.getElementById("configModal").classList.add("show");
-    toggleAddressField();
-    await loadAdditionalAddresses("bridges", name);
+    try {
+      const [bridges, addressData] = await Promise.all([api("/api/bridges"), api("/api/bridges/" + encodeURIComponent(name) + "/addresses")]);
+      const data = bridges.find(x => x.name === name);
+      if (!data) return showToast("Bridge not found");
+      document.getElementById("configMode").value = "edit-bridge"; document.getElementById("configName").value = name;
+      document.getElementById("modalTitle").textContent = "Edit Bridge — " + name;
+      const items = await getAvailableInterfaces("bridge-member", data.members || []);
+      document.getElementById("configFields").innerHTML = `<div class="form-group"><label>STP</label><select class="input" id="cfg_stp">${data.stp_enabled == null ? '<option value="" selected>Keep current</option>' : ""}<option value="${data.stp_enabled ? "true" : "false"}">${data.stp_enabled ? "Enabled" : "Disabled"}</option><option value="${data.stp_enabled ? "false" : "true"}">${data.stp_enabled ? "Disabled" : "Enabled"}</option></select></div>` + interfaceMultiSelect(items, data.members || []) + addressFields("bridge", addressData.address_mode, addressData.primary || "") + additionalAddressFields();
+      document.getElementById("cfg_additional_addresses").value = (addressData.additional_addresses || []).join("\n");
+      toggleAddressField();
+      document.getElementById("configModal").classList.add("show");
+    } catch (err) { showToast("Bridge lookup failed: " + err.message); }
   }
 
   async function deleteBridge(name) {
@@ -2475,15 +2644,17 @@
   }
 
   async function editVlan(name) {
-    const data = (await api("/api/vlans")).find(x => x.name === name);
-    if (!data) return showToast("VLAN not found");
-    const ipv4 = (data.addresses || []).find(x => x.indexOf(".") >= 0) || "";
-    document.getElementById("configMode").value = "edit-vlan"; document.getElementById("configName").value = name;
-    document.getElementById("modalTitle").textContent = "Edit VLAN — " + name;
-    document.getElementById("configFields").innerHTML = field("MTU", "mtu", data.mtu ?? 1500, "number") + `<div class="form-group"><label>State</label><select class="input" id="cfg_state"><option value="">Keep current</option><option value="up">Up</option><option value="down">Down</option></select></div>` + addressFields("vlan", ipv4 ? "static" : "static", ipv4) + additionalAddressFields();
-    document.getElementById("configModal").classList.add("show");
-    toggleAddressField();
-    await loadAdditionalAddresses("vlans", name);
+    try {
+      const [vlans, addressData] = await Promise.all([api("/api/vlans"), api("/api/vlans/" + encodeURIComponent(name) + "/addresses")]);
+      const data = vlans.find(x => x.name === name);
+      if (!data) return showToast("VLAN not found");
+      document.getElementById("configMode").value = "edit-vlan"; document.getElementById("configName").value = name;
+      document.getElementById("modalTitle").textContent = "Edit VLAN — " + name;
+      document.getElementById("configFields").innerHTML = field("MTU", "mtu", data.mtu ?? 1500, "number") + `<div class="form-group"><label>State</label><select class="input" id="cfg_state"><option value="">Keep current</option><option value="up">Up</option><option value="down">Down</option></select></div>` + addressFields("vlan", addressData.address_mode, addressData.primary || "") + additionalAddressFields();
+      document.getElementById("cfg_additional_addresses").value = (addressData.additional_addresses || []).join("\n");
+      toggleAddressField();
+      document.getElementById("configModal").classList.add("show");
+    } catch (err) { showToast("VLAN lookup failed: " + err.message); }
   }
 
   async function deleteVlan(name) {
@@ -2500,14 +2671,18 @@
   async function submitConfigForm(event) {
     event.preventDefault();
     const mode = document.getElementById("configMode").value, name = document.getElementById("configName").value;
+    const clearIP = mode === "edit-wireless"
+      ? !cfg("wifi_bridge") && cfg("wifi_address_mode") === "none"
+      : ["edit-interface", "edit-bridge", "edit-vlan"].includes(mode) && cfg("address_mode") === "none";
+    if (clearIP && !window.confirm(`Clear all IP configuration on ${name}? DHCP and static addresses will be removed, and automatic IPv6 addressing disabled when you press Apply Changes. If you are connected through this interface, you may lose access to Router Manager. Continue?`)) return;
     try {
       let result;
-      if (mode === "add-bridge") result = await api("/api/bridges", {method:"POST", body:JSON.stringify({name:cfg("name"), stp:cfg("stp")==="true", members:list("members"), address_mode:cfg("address_mode"), address:cfg("address")||null, additional_addresses:cfg("additional_addresses").split(/\r?\n/).map(x=>x.trim()).filter(Boolean)})});
-      else if (mode === "add-vlan") result = await api("/api/vlans", {method:"POST", body:JSON.stringify({name:cfg("name"), parent:cfg("parent"), vlan_id:num("vlan_id"), mtu:num("mtu"), address_mode:cfg("address_mode"), address:cfg("address")||null})});
+      if (mode === "add-bridge") result = await api("/api/bridges", {method:"POST", body:JSON.stringify({name:cfg("name"), stp:cfg("stp")==="true", members:list("members"), ...configuredAddresses()})});
+      else if (mode === "add-vlan") result = await api("/api/vlans", {method:"POST", body:JSON.stringify({name:cfg("name"), parent:cfg("parent"), vlan_id:num("vlan_id"), mtu:num("mtu"), ...configuredAddresses()})});
       else if (mode === "edit-wireless") result = await api("/api/wireless/"+encodeURIComponent(name)+"/settings", {method:"PUT", body:JSON.stringify({mode:cfg("wifi_mode"),ssid:cfg("wifi_ssid"),password:cfg("wifi_password"),channel:cfg("wifi_mode")==="client"?"auto":cfg("wifi_channel"),band:cfg("wifi_mode")==="client"?"auto":cfg("wifi_band"),enabled:cfg("wifi_enabled")==="true",bridge:cfg("wifi_bridge"),address_mode:cfg("wifi_address_mode"),address:cfg("wifi_address"),gateway:cfg("wifi_gateway"),dns:cfg("wifi_dns")})});
-      else if (mode === "edit-interface") result = await api("/api/interfaces/"+encodeURIComponent(name), {method:"PUT", body:JSON.stringify({address_mode:cfg("address_mode"), address:cfg("address_mode")==="static"?cfg("address")||null:null, additional_addresses:cfg("additional_addresses").split(/\r?\n/).map(x=>x.trim()).filter(Boolean), mtu:num("mtu"), state:cfg("state")||null})});
-      else if (mode === "edit-bridge") result = await api("/api/bridges/"+encodeURIComponent(name), {method:"PUT", body:JSON.stringify({stp:cfg("stp")==="true", members:list("members"), address_mode:cfg("address_mode"), address:cfg("address")||null})});
-      else if (mode === "edit-vlan") result = await api("/api/vlans/"+encodeURIComponent(name), {method:"PUT", body:JSON.stringify({mtu:num("mtu"), state:cfg("state")||null, address_mode:cfg("address_mode"), address:cfg("address")||null, additional_addresses:cfg("additional_addresses").split(/\r?\n/).map(x=>x.trim()).filter(Boolean)})});
+      else if (mode === "edit-interface") result = await api("/api/interfaces/"+encodeURIComponent(name), {method:"PUT", body:JSON.stringify({...configuredAddresses(), mtu:num("mtu"), state:cfg("state")||null})});
+      else if (mode === "edit-bridge") result = await api("/api/bridges/"+encodeURIComponent(name), {method:"PUT", body:JSON.stringify({stp:cfg("stp")===""?null:cfg("stp")==="true", members:list("members"), ...configuredAddresses()})});
+      else if (mode === "edit-vlan") result = await api("/api/vlans/"+encodeURIComponent(name), {method:"PUT", body:JSON.stringify({mtu:num("mtu"), state:cfg("state")||null, ...configuredAddresses()})});
       if (result && result.staged) {
         const status = await api("/api/config/status");
         closeConfigModal();
@@ -2563,6 +2738,7 @@
     loadConfigStatus();
     const page = location.hash.replace("#", "") || "dashboard";
     if (["dashboard", "neighbors"].includes(page)) loadDashboard();
+    if (page === "connections") loadConnections(true);
     if (page === "interfaces") loadInterfaces();
     if (page === "wireless") loadWireless();
     if (page === "bridges") loadBridges();
@@ -2581,12 +2757,15 @@
     navigate(initialPage);
   }
 
-  loadDashboard();
+  if (["dashboard", "neighbors"].includes(location.hash.replace("#", "") || "dashboard")) loadDashboard();
   loadConfigStatus();
   setInterval(() => {
     loadConfigStatus();
     if (["dashboard", "neighbors"].includes(location.hash.replace("#", "") || "dashboard")) loadDashboard();
   }, 2000);
+  setInterval(() => {
+    if (location.hash === "#connections" && document.getElementById("connectionAutoRefresh").checked) loadConnections();
+  }, 5000);
 </script>
 </body>
 </html>

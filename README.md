@@ -12,6 +12,38 @@ Screenshots of the Router Manager web interface. Public WAN addresses shown in t
 
 ![Router dashboard with traffic monitoring and interface status](screenshots/dashboard.png)
 
+### Connections
+
+Open **Dashboard → Connections** to inspect the router's live Linux
+connection-tracking table. Install the `conntrack` package first (see
+Requirements). Select a LAN bridge, VLAN, wireless or physical interface with
+an assigned IP network; the page defaults to `lan0` when available, otherwise
+a LAN-named or Kea-configured interface, or prompts you to select one.
+
+- See the original source IP and port, destination IP and port, protocol,
+  tracked state and remaining timeout. Source/destination addresses are the
+  original conntrack tuple, not the translated reply tuple.
+- Device names and MAC addresses come from the live neighbor table and active
+  Kea leases, including configured hostname aliases. Choose **Source device**
+  to filter by hostname/alias, MAC and associated IP addresses. IPv4 and IPv6
+  addresses with the same known MAC on the selected interface are grouped as
+  one device; when the MAC is unknown, each source IP has its own entry. The
+  selected device remains selected during refreshes, even when it has no
+  active connections.
+- Byte counters are shown only if the kernel already provides them.
+- The page refreshes every five seconds while open; disable auto-refresh to
+  inspect a snapshot. Large results are limited to 2,000 connection rows;
+  select an individual source device to narrow the result.
+
+This is a **read-only live view**, not a permanent history, DNS name lookup,
+or packet capture. The source interface is inferred from live connected
+subnets (longest prefix wins; equally specific overlapping subnets are
+excluded). Router-owned source addresses are excluded. Connections initiated
+from outside the selected network, untracked traffic, and traffic switched
+locally without passing through the router's connection tracker are not
+shown. It does not alter firewall rules, enable conntrack accounting, change
+configuration files, or require Apply Changes.
+
 ### Connected devices and neighbors
 
 Open **Dashboard → Neighbors** for the dedicated live ARP and DHCP client view. The main dashboard is under **Dashboard → Overview**. Wireless configuration is under **Network → Interfaces → Wireless**. The Neighbors Source column identifies associated local AP clients by MAC address using `iw`, for example `ARP + DHCP + Wi-Fi (wlan0)`. Devices behind external access points cannot be identified by this method. Screenshots below show the earlier layout.
@@ -42,6 +74,8 @@ Open **Dashboard → Neighbors** for the dedicated live ARP and DHCP client view
 
 - **Monitoring:** View network interface and system status.
 - **Interfaces, bridges, and VLANs:** Inspect existing Linux devices and stage supported network configuration changes. Firewall enablement checkboxes are available on these pages.
+- **No IP address (Layer 2):** Select No IP address on an Ethernet/other interface, bridge, VLAN or wireless interface to clear all configured IPv4/IPv6 addresses and disable DHCP, link-local addresses and IPv6 router advertisements. The device, link state, bridge membership and VLAN attachments are retained. For safety, loopback cannot be cleared. Changes are staged until Apply; clearing a management or WAN address can disconnect the router. Separately configured static routes, Kea DHCP server settings and VRRP floating IPs are not deleted automatically; review them independently. If you use custom networkd files, wildcard matches, or drop-ins that override Router Manager, review those as well to ensure they do not re-enable addressing.
+- **DHCP plus static addresses:** Bridges and VLANs can obtain their main IPv4 address by DHCP and also have additional persistent IPv4 or IPv6 static addresses. Add/edit the interface, select DHCP, and enter one CIDR per line under Additional static IP addresses. The DHCP lease is not copied into a static setting. Save and Apply Changes to activate; clearing the list removes the extra addresses while keeping DHCP enabled.
 - **Routing:** View routes and manage supported static routes using systemd-networkd.
 - **DHCPv4:** Configure Kea DHCP server settings, address pool, gateway, lease lifetime, domain, up to three DNS servers, and MAC-based IP address reservations; inspect leases.
 - **Firewall:** Inspect nftables chains and rules; configure source NAT (by IPv4 CIDR or incoming interface) and TCP/UDP port forwarding.
@@ -55,6 +89,7 @@ Open **Dashboard → Neighbors** for the dedicated live ARP and DHCP client view
 - Python 3 with `fastapi`, `uvicorn`, and `pydantic` available to the service's Python interpreter.
 - `iproute2` and `systemctl`.
 - `nftables` for firewall, NAT, and port forwarding management.
+- `conntrack` for the optional live Connections view.
 - Kea DHCPv4 server (`kea-dhcp4-server`) for DHCP features.
 - Root privileges for the current service configuration.
 
@@ -63,7 +98,7 @@ Install typical Ubuntu dependencies (package names may differ by release):
 ```bash
 sudo apt update
 sudo apt install python3 python3-fastapi python3-uvicorn python3-pydantic \
-  iproute2 nftables kea-dhcp4-server
+  iproute2 nftables kea-dhcp4-server conntrack
 ```
 
 If your distribution does not provide the Python packages, install them in an appropriate Python environment and update `ExecStart` in the systemd service accordingly.
@@ -73,12 +108,12 @@ If your distribution does not provide the Python packages, install them in an ap
 The included installer deploys the application to `/usr/local/lib/router-manager`, installs the systemd service, enables it at boot, and starts it.
 
 ```bash
-unzip router-manager-usr-local-port80.zip
-cd router-manager-usr-local-port80  # or the directory containing the extracted files
+unzip linux-router-no-ip-address.zip
+cd linux-router  # or the directory containing the extracted files
 sudo bash install-router-manager-local.sh
 ```
 
-The installer expects `app.py`, `auth.py`, `setup-admin.py`, `login.html`, `index.html`, and `router-manager.service` in the **same directory** as the installation script. If the ZIP extracts directly into your current directory, run the script there instead.
+The installer expects the application files (including `app.py`, `connection_tracker.py`, `auth.py`, `setup-admin.py`, `login.html`, `index.html`, and the systemd service files) in the **same directory** as the installation script. If the ZIP extracts directly into your current directory, run the script there instead.
 
 The installer prompts for an administrator password (minimum 12 characters) on first installation. The login username is `admin`. To change the password and invalidate all active sessions:
 

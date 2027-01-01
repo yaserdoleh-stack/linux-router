@@ -188,12 +188,13 @@ def _networkd_path(name):
 
 
 def _networkd_config(name, cfg):
-    if not cfg['enabled']:
+    if not cfg['enabled'] and cfg['address_mode'] != 'none':
         return None
     lines = ['[Match]', f'Name={name}', '', '[Network]']
-    if cfg['bridge']:
+    no_ip = ['DHCP=no', 'LinkLocalAddressing=no', 'IPv6AcceptRA=no', 'KeepConfiguration=no']
+    if cfg['bridge'] and cfg['enabled']:
         lines.append(f"Bridge={cfg['bridge']}")
-        lines.append('LinkLocalAddressing=no')
+        lines.extend(no_ip)
     elif cfg['address_mode'] == 'dhcp':
         lines.append('DHCP=ipv4')
     elif cfg['address_mode'] == 'static':
@@ -201,7 +202,7 @@ def _networkd_config(name, cfg):
         if cfg['gateway']: lines.append(f"Gateway={cfg['gateway']}")
         if cfg['dns']: lines.append('DNS=' + ' '.join(cfg['dns'].replace(',', ' ').split()))
     else:
-        lines.append('LinkLocalAddressing=no')
+        lines.extend(no_ip)
     return '\n'.join(lines) + '\n'
 
 

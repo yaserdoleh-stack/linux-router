@@ -25,6 +25,7 @@ from collections import defaultdict, deque
 import floating_ip
 import kea_http_sync as dhcp_sync
 import wireless_manager
+import connection_tracker
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="Linux Router Manager API", version="1.0.0")
@@ -112,6 +113,7 @@ class BridgeCreate(BaseModel):
     members: list[str] = []
     address_mode: str = "static"
     address: str | None = None
+    additional_addresses: list[str] = Field(default_factory=list)
 
 
 class BridgeUpdate(BaseModel):
@@ -129,6 +131,7 @@ class VlanCreate(BaseModel):
     mtu: int | None = None
     address_mode: str = "static"
     address: str | None = None
+    additional_addresses: list[str] = Field(default_factory=list)
 
 
 class VlanUpdate(BaseModel):
@@ -234,8 +237,8 @@ def validate_ifname(name: str) -> str:
 
 def validate_ipv4_config(address_mode: str, address: str | None) -> tuple[str, str | None]:
     mode = (address_mode or "dhcp").lower()
-    if mode not in {"dhcp", "static"}:
-        raise HTTPException(400, "Address mode must be DHCP or static")
+    if mode not in {"dhcp", "static", "none"}:
+        raise HTTPException(400, "Address mode must be DHCP, static, or none")
     if mode == "static":
         if not address:
             raise HTTPException(400, "A static IPv4 address with CIDR is required")
@@ -1254,9 +1257,9 @@ def _networkd_match_name(path: Path, name: str) -> bool:
         if line.startswith("["):
             in_match = line.lower() == "[match]"
             continue
-        if in_match and line.lower().startswith("name="):
-            pattern = line.split("=", 1)[1].strip()
-            if pattern == name:
+        if in_match and "=" in line:
+            key, pattern = (part.strip() for part in line.split("=", 1))
+            if key.lower() == "name" and pattern == name:
                 return True
     return False
 
@@ -1273,13 +1276,21 @@ def find_matching_networkd_file(name: str, base_dir: Path = NETWORKD_DIR) -> Pat
 
 def add_vlan_to_parent_networkd(parent: str, vlan: str, base_dir: Path) -> Path:
     path = find_matching_networkd_file(parent, base_dir)
+    installed = None
     if path is None:
+        # A newly created VLAN may use an existing externally configured
+        # bridge/physical parent. Retain that parent's DHCP, static addresses,
+        # and other settings rather than replacing it with a bare VLAN= file.
+        installed = find_matching_networkd_file(parent, NETWORKD_DIR) if base_dir == NETWORKD_STAGING_DIR else None
         path = vlan_parent_network_path(parent, base_dir)
-        content = vlan_parent_network_content(parent, vlan)
-        write_staged_file(path, content) if base_dir == NETWORKD_STAGING_DIR else write_networkd_file(path, content)
-        return path
-
-    content = path.read_text()
+        if installed is not None and not installed.name.startswith(NETWORKD_PREFIX):
+            content = installed.read_text()
+        else:
+            content = vlan_parent_network_content(parent, vlan)
+            write_staged_file(path, content) if base_dir == NETWORKD_STAGING_DIR else write_networkd_file(path, content)
+            return path
+    else:
+        content = path.read_text()
     lines = content.splitlines()
     in_network = False
     already = False
@@ -1291,9 +1302,11 @@ def add_vlan_to_parent_networkd(parent: str, vlan: str, base_dir: Path) -> Path:
             if in_network:
                 insert_at = idx + 1
             continue
-        if in_network and stripped.lower().startswith("vlan=") and stripped.split("=", 1)[1].strip() == vlan:
-            already = True
-            break
+        if in_network and "=" in stripped:
+            key, value = (part.strip() for part in stripped.split("=", 1))
+            if key.lower() == "vlan" and value == vlan:
+                already = True
+                break
     if not already:
         if insert_at is None:
             if lines and lines[-1].strip():
@@ -1306,15 +1319,22 @@ def add_vlan_to_parent_networkd(parent: str, vlan: str, base_dir: Path) -> Path:
             write_staged_file(path, new_content)
         else:
             write_networkd_file(path, new_content)
-    return path
+    return installed if already and installed is not None and not path.exists() else path
 
 
 def bridge_netdev_content(name: str, stp: bool) -> str:
     return f"""[NetDev]\nName={name}\nKind=bridge\n\n[Bridge]\nSTP={'yes' if stp else 'no'}\n"""
 
 
+NO_IP_MARKER = "# Router Manager: no IP address"
+NO_IP_SETTINGS = ("DHCP=no", "LinkLocalAddressing=no", "IPv6AcceptRA=no", "KeepConfiguration=no")
+NO_IP_SETTING_NAMES = {"dhcp", "linklocaladdressing", "ipv6acceptra", "keepconfiguration"}
+
+
 def ipv4_network_section(address_mode: str, address: str | None) -> str:
     mode, addr = validate_ipv4_config(address_mode, address)
+    if mode == "none":
+        return "\n".join((NO_IP_MARKER, *NO_IP_SETTINGS)) + "\n"
     if mode == "dhcp":
         return "DHCP=ipv4\n"
     return f"Address={addr}\n"
@@ -1338,32 +1358,205 @@ def normalized_secondary_addresses(values: list[str] | None, primary: str | None
     return result
 
 
-def networkd_addresses_for(name: str, kind: str) -> list[str]:
-    pathfn = bridge_network_path if kind == "bridge" else vlan_network_path
-    stage = pathfn(name, NETWORKD_STAGING_DIR)
-    live = pathfn(name)
-    path = stage if NETWORKD_STAGING_MARKER.exists() and stage.exists() else live
-    addresses = []
-    if path.exists():
-        for line in path.read_text().splitlines():
-            if line.strip().startswith("Address="):
-                try:
-                    addresses.append(str(ipaddress.ip_interface(line.split("=", 1)[1].strip())))
-                except ValueError:
+def _networkd_sections(content: str) -> list[tuple[str, list[str]]]:
+    sections: list[tuple[str, list[str]]] = [("", [])]
+    for line in content.splitlines():
+        if re.fullmatch(r"\s*\[[^\]]+\]\s*", line):
+            sections.append((line.strip(), []))
+        else:
+            sections[-1][1].append(line)
+    return sections
+
+
+def _networkd_setting(line: str) -> tuple[str, str]:
+    line = line.strip()
+    if not line or line.startswith(("#", ";")) or "=" not in line:
+        return "", ""
+    key, value = line.split("=", 1)
+    return key.strip().lower(), value.strip()
+
+
+def _networkd_address(value: str) -> str | None:
+    try:
+        return str(ipaddress.ip_interface(value))
+    except ValueError:
+        return None
+
+
+def _networkd_address_state(content: str | None, current: dict | None = None) -> dict:
+    """Read configured addresses, not a leased IPv4 address from the kernel."""
+    if content is None:
+        current = current or {}
+        dynamic = current.get("dynamic_ipv4_addresses", [])
+        ipv4 = next((a for a in current.get("addresses", []) if ":" not in a), None)
+        mode = "dhcp" if dynamic else ("static" if ipv4 else "none")
+        return {"address_mode": mode, "primary": ipv4 if mode == "static" else None,
+                "additional_addresses": []}
+
+    dhcp = ""
+    values: list[str] = []
+    for header, lines in _networkd_sections(content):
+        section = header.lower()
+        if section not in ("[network]", "[address]"):
+            continue
+        for line in lines:
+            key, value = _networkd_setting(line)
+            if key == "dhcp" and section == "[network]":
+                dhcp = value.lower()
+            elif key == "address":
+                if not value and section == "[network]":
+                    values.clear()
+                elif (parsed := _networkd_address(value)) and parsed not in values:
+                    values.append(parsed)
+    if dhcp in ("ipv4", "yes", "true", "on", "1", "both"):
+        mode = "dhcp"
+    elif values or dhcp == "ipv6":
+        mode = "static"
+    else:
+        # An otherwise unnumbered .network file has no configured IPv4.
+        mode = "none"
+    primary = next((a for a in values if ":" not in a), None) if mode == "static" else None
+    return {"address_mode": mode, "primary": primary,
+            "additional_addresses": [a for a in values if a != primary]}
+
+
+def _address_config_source(name: str, stage_dir: Path | None = None) -> tuple[Path | None, str | None]:
+    """Prefer a matching staged file, then the installed exact-name config."""
+    stage_dir = stage_dir or (NETWORKD_STAGING_DIR if NETWORKD_STAGING_MARKER.exists() else None)
+    if stage_dir is not None:
+        path = find_matching_networkd_file(name, stage_dir)
+        if path is not None:
+            return path, path.read_text()
+    else:
+        pending = _read_pending_config_json()
+        if pending is not None:
+            stage_dir = NETWORKD_STAGING_DIR
+            for filename, content in sorted(pending.items()):
+                if filename.endswith(".network") and any(
+                    _networkd_setting(line) == ("name", name)
+                    for header, lines in _networkd_sections(content)
+                    if header.lower() == "[match]" for line in lines
+                ):
+                    return stage_dir / filename, content
+    live = sorted(p for p in NETWORKD_DIR.glob("*.network")
+                  if _networkd_match_name(p, name)
+                  and (stage_dir is None or not p.name.startswith(NETWORKD_PREFIX)))
+    return (live[0], live[0].read_text()) if live else (None, None)
+
+
+def _address_target(source: Path | None, fallback: Path, stage_dir: Path, mode: str) -> Path:
+    target = source if source is not None and source.parent == stage_dir else fallback
+    if mode == "none" and source is not None and source.parent != stage_dir and source.name < target.name:
+        raise HTTPException(409, f"Cannot clear IP configuration: {source.name} takes priority over {target.name}. Adjust the external networkd file priority first.")
+    return target
+
+
+def _address_update_values(content: str | None, current: dict, update) -> tuple[str, str | None, list[str]]:
+    saved = _networkd_address_state(content, current)
+    requested_mode = update.address_mode or ("static" if update.address else saved["address_mode"])
+    primary = update.address if update.address is not None else saved["primary"]
+    mode, primary = validate_ipv4_config(requested_mode, primary)
+    if mode == "none":
+        return mode, None, []
+    values = update.additional_addresses
+    if values is None:
+        # Missing means retain the old additional addresses. If an existing
+        # secondary was promoted to primary, it need not occur twice.
+        values = [a for a in saved["additional_addresses"] if a != primary]
+    return mode, primary, normalized_secondary_addresses(values, primary)
+
+
+def _replace_networkd_address_settings(name: str, content: str | None,
+                                       mode: str, primary: str | None, secondary: list[str],
+                                       mtu: int | None = None, state: str | None = None) -> str:
+    """Replace address settings while retaining unrelated networkd directives.
+
+    Existing [Address] blocks with additional options are retained for addresses
+    that remain configured. Regenerate inline Address= entries otherwise.
+    """
+    mode, primary = validate_ipv4_config(mode, primary)
+    desired = [] if mode == "none" else ([primary] if primary else []) + normalized_secondary_addresses(secondary, primary)
+    sections = _networkd_sections(content or f"[Match]\nName={name}\n\n[Network]\n")
+    was_no_ip = NO_IP_MARKER in (content or "")
+    previous_dhcp = ""
+    preserved_blocks = {}
+    remaining = []
+    for header, lines in sections:
+        section = header.lower()
+        if section == "[network]":
+            kept = []
+            for line in lines:
+                key, value = _networkd_setting(line)
+                if key == "dhcp":
+                    previous_dhcp = value.lower()
+                elif key == "address" or line.strip() == NO_IP_MARKER:
                     continue
-    return addresses
+                elif (mode == "none" or was_no_ip) and key in NO_IP_SETTING_NAMES:
+                    continue
+                elif mode == "none" and key in {"gateway", "dns", "domains", "defaultrouteondevice"}:
+                    continue
+                else:
+                    kept.append(line)
+            remaining.append((header, kept))
+        elif section == "[address]":
+            address = next((_networkd_address(value) for line in lines
+                            for key, value in [_networkd_setting(line)] if key == "address"), None)
+            if address in desired:
+                preserved_blocks.setdefault(address, (header, lines))
+        else:
+            remaining.append((header, list(lines)))
+
+    network = next((lines for header, lines in remaining if header.lower() == "[network]"), None)
+    if network is None:
+        network = []
+        remaining.append(("[Network]", network))
+    # The selector controls IPv4 DHCP only; preserve already enabled IPv6 DHCP.
+    dhcp6 = previous_dhcp in ("ipv6", "yes", "true", "on", "1", "both")
+    dhcp_value = ("yes" if dhcp6 else "ipv4") if mode == "dhcp" else ("ipv6" if dhcp6 else "no")
+    settings = [NO_IP_MARKER, *NO_IP_SETTINGS] if mode == "none" else [f"DHCP={dhcp_value}"]
+    if preserved_blocks:
+        # Keep per-address attributes, and put all configured addresses in
+        # ordered [Address] sections so the first static IPv4 remains primary.
+        for address in desired:
+            remaining.append(preserved_blocks.get(address, ("[Address]", [f"Address={address}"])))
+    else:
+        settings += [f"Address={address}" for address in desired]
+    network[:0] = settings
+
+    changes = {}
+    if mtu is not None:
+        if not 576 <= mtu <= 65535:
+            raise HTTPException(400, "MTU must be between 576 and 65535")
+        changes["mtubytes"] = f"MTUBytes={mtu}"
+    if state is not None:
+        if state not in ("up", "down"):
+            raise HTTPException(400, "State must be up or down")
+        changes["activationpolicy"] = f"ActivationPolicy={state}"
+    if changes:
+        link_sections = [lines for header, lines in remaining if header.lower() == "[link]"]
+        if not link_sections:
+            link_sections = [[]]
+            remaining.insert(1, ("[Link]", link_sections[0]))
+        for lines in link_sections:
+            lines[:] = [line for line in lines if _networkd_setting(line)[0] not in changes]
+        link_sections[0][:0] = list(changes.values())
+
+    output = []
+    for header, lines in remaining:
+        if header:
+            if output and output[-1].strip():
+                output.append("")
+            output.append(header)
+        output.extend(lines)
+    return "\n".join(output).rstrip() + "\n"
 
 
-def add_secondary_networkd_addresses(path: Path, values: list[str]) -> None:
-    if not values:
-        return
-    content = path.read_text()
-    content = content.rstrip("\n") + "\n" + "".join(f"Address={a}\n" for a in values)
-    write_staged_file(path, content)
-
-
-def bridge_network_content(name: str, address_mode: str, address: str | None) -> str:
-    return f"""[Match]\nName={name}\n\n[Network]\n{ipv4_network_section(address_mode, address)}"""
+def bridge_network_content(name: str, address_mode: str, address: str | None,
+                           additional_addresses: list[str] | None = None) -> str:
+    mode, primary = validate_ipv4_config(address_mode, address)
+    secondary = [] if mode == "none" else normalized_secondary_addresses(additional_addresses, primary)
+    return (f"[Match]\nName={name}\n\n[Network]\n" + ipv4_network_section(mode, primary)
+            + "".join(f"Address={a}\n" for a in secondary))
 
 
 def bridge_member_network_content(member: str, bridge: str) -> str:
@@ -1374,8 +1567,9 @@ def vlan_netdev_content(name: str, vlan_id: int) -> str:
     return f"""[NetDev]\nName={name}\nKind=vlan\n\n[VLAN]\nId={vlan_id}\n"""
 
 
-def vlan_network_content(name: str, address_mode: str, address: str | None) -> str:
-    return f"""[Match]\nName={name}\n\n[Network]\n{ipv4_network_section(address_mode, address)}"""
+def vlan_network_content(name: str, address_mode: str, address: str | None,
+                         additional_addresses: list[str] | None = None) -> str:
+    return bridge_network_content(name, address_mode, address, additional_addresses)
 
 
 def vlan_parent_network_content(parent: str, vlan: str) -> str:
@@ -1395,16 +1589,18 @@ async def networkd_reload(*interfaces: str) -> None:
             await run_command("networkctl", "reconfigure", interface)
 
 
-async def write_bridge_networkd(name: str, stp: bool, members: list[str], address_mode: str, address: str | None, base_dir: Path = NETWORKD_STAGING_DIR) -> None:
+async def write_bridge_networkd(name: str, stp: bool, members: list[str], address_mode: str, address: str | None, base_dir: Path = NETWORKD_STAGING_DIR,
+                                additional_addresses: list[str] | None = None) -> None:
     validate_ifname(name)
     mode, addr = validate_ipv4_config(address_mode, address)
+    secondary = [] if mode == "none" else normalized_secondary_addresses(additional_addresses, addr)
     if base_dir == NETWORKD_STAGING_DIR:
         prepare_staging()
         writer = write_staged_file
     else:
         writer = write_networkd_file
     writer(bridge_netdev_path(name, base_dir), bridge_netdev_content(name, stp))
-    writer(bridge_network_path(name, base_dir), bridge_network_content(name, mode, addr))
+    writer(bridge_network_path(name, base_dir), bridge_network_content(name, mode, addr, secondary))
 
     desired = set(members)
     existing = base_dir.glob(f"{NETWORKD_PREFIX}{name}-member-*.network")
@@ -1420,12 +1616,16 @@ async def write_bridge_networkd(name: str, stp: bool, members: list[str], addres
         writer(bridge_member_network_path(name, member, base_dir), bridge_member_network_content(member, name))
 
 
-async def write_vlan_networkd(name: str, parent: str, vlan_id: int, mtu: int | None, address_mode: str, address: str | None, base_dir: Path = NETWORKD_STAGING_DIR, state: str | None = None) -> None:
+async def write_vlan_networkd(name: str, parent: str, vlan_id: int, mtu: int | None, address_mode: str, address: str | None, base_dir: Path = NETWORKD_STAGING_DIR, state: str | None = None,
+                              additional_addresses: list[str] | None = None) -> None:
     validate_ifname(name)
     validate_ifname(parent)
     if not 1 <= vlan_id <= 4094:
         raise HTTPException(400, "VLAN ID must be 1-4094")
     mode, addr = validate_ipv4_config(address_mode, address)
+    secondary = [] if mode == "none" else normalized_secondary_addresses(additional_addresses, addr)
+    if mtu is not None and not 576 <= mtu <= 65535:
+        raise HTTPException(400, "MTU must be between 576 and 65535")
     if base_dir == NETWORKD_STAGING_DIR:
         prepare_staging()
         writer = write_staged_file
@@ -1434,10 +1634,8 @@ async def write_vlan_networkd(name: str, parent: str, vlan_id: int, mtu: int | N
     if state is not None and state not in ("up", "down"):
         raise HTTPException(400, "State must be up or down")
     writer(vlan_netdev_path(name, base_dir), vlan_netdev_content(name, vlan_id))
-    writer(vlan_network_path(name, base_dir), vlan_network_content(name, mode, addr))
+    writer(vlan_network_path(name, base_dir), vlan_network_content(name, mode, addr, secondary))
     if mtu is not None or state in ("up", "down"):
-        if mtu is not None and not 576 <= mtu <= 65535:
-            raise HTTPException(400, "MTU must be between 576 and 65535")
         path = vlan_network_path(name, base_dir)
         content = path.read_text()
         link_lines = []
@@ -2147,6 +2345,12 @@ async def get_interfaces() -> list[dict[str, Any]]:
             "category": category,
             "operstate": item.get("operstate", "unknown").lower(),
             "addresses": addresses,
+            "dynamic_ipv4_addresses": [
+                f"{addr['local']}/{addr['prefixlen']}" for addr in item.get("addr_info", [])
+                if addr.get("family") == "inet" and (
+                    addr.get("dynamic") or "dynamic" in (addr.get("flags") or [])
+                )
+            ],
             "mtu": item.get("mtu"),
             "speed": "—",
             "parent": parent,
@@ -2299,150 +2503,63 @@ async def interfaces():
 
 @app.get("/api/interfaces/{name}")
 async def interface_detail(name: str):
-    items = await get_interfaces()
-    for item in items:
-        if item["name"] == name:
-            stage = interface_network_path(name, NETWORKD_STAGING_DIR)
-            live = interface_network_path(name)
-            path = stage if NETWORKD_STAGING_MARKER.exists() and stage.exists() else live
-            detail = dict(item)
-            if path.exists():
-                content = path.read_text()
-                if any(line.strip() in ("DHCP=ipv4", "DHCP=yes") for line in content.splitlines()):
-                    detail["address_mode"] = "dhcp"
-                elif any(line.strip().startswith("Address=") for line in content.splitlines()):
-                    detail["address_mode"] = "static"
-            return detail
-    raise HTTPException(404, "Interface not found")
+    validate_ifname(name)
+    current = next((i for i in await get_interfaces() if i["name"] == name), None)
+    if current is None:
+        raise HTTPException(404, "Interface not found")
+    _, content = _address_config_source(name)
+    return {**current, **_networkd_address_state(content, current)}
 
 
 @app.get("/api/interfaces/{name}/addresses")
 async def interface_configured_addresses(name: str):
     validate_ifname(name)
-    stage = interface_network_path(name, NETWORKD_STAGING_DIR)
-    live = interface_network_path(name)
-    path = stage if NETWORKD_STAGING_MARKER.exists() and stage.exists() else live
-    values = []
-    if path.exists():
-        for line in path.read_text().splitlines():
-            if line.strip().startswith("Address="):
-                value = line.split("=", 1)[1].strip()
-                try:
-                    values.append(str(ipaddress.ip_interface(value)))
-                except ValueError:
-                    pass
-    return {"primary": values[0] if values else None, "additional_addresses": values[1:]}
+    _, content = _address_config_source(name)
+    current = None
+    if content is None or name == "lo":
+        current = next((i for i in await get_interfaces() if i["name"] == name), None)
+        if current is None:
+            raise HTTPException(404, "Interface not found")
+    if name == "lo" and content is None:
+        return {"address_mode": "static", "primary": "127.0.0.1/8", "additional_addresses": []}
+    return _networkd_address_state(content, current)
 
 
 @app.put("/api/interfaces/{name}")
 async def update_interface(name: str, update: InterfaceUpdate):
-    items = await get_interfaces()
-    current = next((x for x in items if x["name"] == name), None)
+    validate_ifname(name)
+    current = next((i for i in await get_interfaces() if i["name"] == name), None)
     if current is None:
         raise HTTPException(404, "Interface not found")
+    if name == "lo" and (update.address_mode or "").lower() == "none":
+        raise HTTPException(400, "The loopback interface must retain its loopback addresses")
     try:
-        validate_ifname(name)
-        mtu = update.mtu if update.mtu is not None else current.get("mtu")
-        if mtu is not None and not 576 <= mtu <= 65535:
-            raise HTTPException(400, "MTU must be between 576 and 65535")
-        if update.state is not None and update.state not in ("up", "down"):
-            raise HTTPException(400, "State must be up or down")
-
-        master = None
-        master_path = Path("/sys/class/net") / name / "master"
-        if master_path.exists():
-            try:
-                master = master_path.resolve().name
-            except OSError:
-                master = None
-
+        # The wireless page owns the higher-priority 04-*.network file.
+        # Never stage a conflicting 05-*.network file for an active radio.
+        if current.get("category") == "wireless":
+            raise HTTPException(409, "Edit IP configuration on the Wireless page")
         stage_dir = prepare_staging()
-        path = interface_network_path(name, stage_dir)
-        live_path = interface_network_path(name)
-        existing = path.read_text() if path.exists() else (live_path.read_text() if live_path.exists() else "")
-        current_ipv4 = next((a for a in current.get("addresses", []) if ":" not in a), None)
-        if update.address_mode is not None:
-            mode, address = validate_ipv4_config(update.address_mode, update.address)
-        elif update.address:
-            mode, address = validate_ipv4_config("static", update.address)
-        elif "DHCP=ipv4" in existing or "DHCP=yes" in existing:
-            mode, address = "dhcp", None
-        elif any(line.strip().startswith("Address=") for line in existing.splitlines()):
-            mode = "static"
-            address = next((line.split("=", 1)[1].strip() for line in existing.splitlines() if line.strip().startswith("Address=")), current_ipv4)
-        elif current_ipv4:
-            mode, address = "static", current_ipv4
-        else:
-            mode, address = None, None
-
-        # Additional addresses are explicit networkd Address= entries. None means
-        # retain existing entries; [] means remove all secondary addresses.
-        existing_addresses = []
-        for line in existing.splitlines():
-            if line.strip().startswith("Address="):
-                value = line.split("=", 1)[1].strip()
-                try:
-                    existing_addresses.append(str(ipaddress.ip_interface(value)))
-                except ValueError:
-                    pass
-        if update.additional_addresses is None:
-            secondary = (existing_addresses if mode == "dhcp" and update.address_mode is None else existing_addresses[1:]) if existing_addresses else []
-        else:
-            if len(update.additional_addresses) > 32:
-                raise HTTPException(400, "Maximum 32 additional IP addresses")
-            secondary = []
-            for value in update.additional_addresses:
-                try:
-                    parsed = ipaddress.ip_interface(value.strip())
-                except (ValueError, AttributeError) as exc:
-                    raise HTTPException(400, f"Invalid additional IP address: {value}") from exc
-                normalized = str(parsed)
-                if normalized not in secondary:
-                    secondary.append(normalized)
-        if mode == "static":
-            primary = address
-        elif mode == "dhcp":
-            primary = None
-        elif existing_addresses:
-            primary = existing_addresses[0]
-        else:
-            primary = address
-        if mode != "dhcp" and primary in secondary:
-            raise HTTPException(400, "Additional IP address duplicates the primary address")
-
-        if master:
-            path = bridge_member_network_path(master, name, stage_dir)
-            content = f"[Match]\nName={name}\n\n[Link]\n"
-            if mtu is not None:
-                content += f"MTUBytes={mtu}\n"
-            if update.state in ("up", "down"):
-                content += f"ActivationPolicy={update.state}\n"
-            content += f"\n[Network]\nBridge={master}\n"
-            if mode == "static" and primary:
-                content += f"Address={primary}\n"
-            elif mode == "dhcp":
-                content += "DHCP=ipv4\n"
-            content += "".join(f"Address={ip}\n" for ip in secondary)
-        else:
-            if mode is None:
-                content = f"[Match]\nName={name}\n\n[Link]\n"
-                if mtu is not None:
-                    content += f"MTUBytes={mtu}\n"
-                if update.state in ("up", "down"):
-                    content += f"ActivationPolicy={update.state}\n"
-                content += "\n[Network]\n"
-            else:
-                content = interface_network_content(name, mode, primary, mtu, state=update.state)
-            if secondary:
-                content += "".join(f"Address={ip}\n" for ip in secondary)
-            path = interface_network_path(name, stage_dir)
-
-        write_staged_file(path, content)
-        # Persist the interface draft before acknowledging the request.  The
-        # middleware's best-effort write must not be the only persistence path.
+        source, content = _address_config_source(name, stage_dir)
+        mode, primary, secondary = _address_update_values(content, current, update)
+        if name == "lo" and mode == "none":
+            raise HTTPException(400, "The loopback interface must retain its loopback addresses")
+        mtu = update.mtu if update.mtu is not None else current.get("mtu")
+        # Preserve the effective existing bridge membership and all networkd
+        # link settings rather than replacing an existing member/parent file.
+        master_path = Path("/sys/class/net") / name / "master"
+        master = master_path.resolve().name if master_path.exists() else None
+        if content is None and master:
+            if (Path("/sys/class/net") / master / "bridge").is_dir():
+                content = f"[Match]\nName={name}\n\n[Network]\nBridge={master}\n"
+            elif (Path("/sys/class/net") / master / "bonding").is_dir():
+                content = f"[Match]\nName={name}\n\n[Network]\nBond={master}\n"
+        path = _address_target(source, interface_network_path(name, stage_dir), stage_dir, mode)
+        updated = _replace_networkd_address_settings(name, content, mode, primary, secondary,
+                                                     mtu=mtu, state=update.state)
+        write_staged_file(path, updated)
         persist_staging_json()
         pending_files = _read_pending_config_json() or {}
-        if pending_files.get(path.name) != content:
+        if pending_files.get(path.name) != updated:
             raise HTTPException(500, "Interface draft was not saved to config.json")
         return {"name": name, "staged": True, "message": "Interface change staged; press Apply to activate it"}
     except HTTPException:
@@ -2733,7 +2850,9 @@ async def create_bridge(create: BridgeCreate):
         mode, addr = validate_ipv4_config(create.address_mode, create.address)
         if any(m == create.name for m in create.members):
             raise HTTPException(400, "A bridge cannot contain itself")
-        await write_bridge_networkd(create.name, create.stp, create.members, mode, addr, prepare_staging())
+        await write_bridge_networkd(create.name, create.stp, create.members, mode, addr, prepare_staging(),
+                                    additional_addresses=create.additional_addresses)
+        persist_staging_json()
         return {"name": create.name, "staged": True, "message": "Bridge change staged; press Apply to activate it"}
     except HTTPException:
         raise
@@ -2771,53 +2890,68 @@ async def delete_bridge(name: str):
 @app.get("/api/bridges/{name}/addresses")
 async def bridge_configured_addresses(name: str):
     validate_ifname(name)
-    values = networkd_addresses_for(name, "bridge")
-    return {"primary": values[0] if values else None, "additional_addresses": values[1:]}
+    _, content = _address_config_source(name)
+    current = None
+    if content is None:
+        current = next((b for b in await get_bridges() if b["name"] == name), None)
+        if current is None:
+            raise HTTPException(404, "Bridge not found")
+    return _networkd_address_state(content, current)
 
 
 @app.put("/api/bridges/{name}")
 async def update_bridge(name: str, update: BridgeUpdate):
+    validate_ifname(name)
     bridges_now = await get_bridges()
     current = next((b for b in bridges_now if b["name"] == name), None)
     if current is None:
         raise HTTPException(404, "Bridge not found")
     try:
-        stp = current.get("stp_enabled") if update.stp is None else update.stp
-        members = current.get("members", []) if update.members is None else update.members
         stage_dir = prepare_staging()
-        managed_network = bridge_network_path(name, stage_dir)
-        live_managed_network = bridge_network_path(name)
-        if update.address_mode is None and managed_network.exists():
-            persisted = managed_network.read_text()
-            address_mode = "dhcp" if "DHCP=ipv4" in persisted else "static"
-            address = next((line.split("=", 1)[1].strip() for line in persisted.splitlines() if line.startswith("Address=")), None)
-        else:
-            address_mode = update.address_mode or ("static" if any("." in a and ":" not in a for a in current.get("addresses", [])) else "dhcp")
-            address = update.address if update.address_mode else next((a for a in current.get("addresses", []) if ":" not in a), None)
-        mode, addr = validate_ipv4_config(address_mode, address)
-        managed_bridge = bridge_netdev_path(name, stage_dir).exists()
-        if managed_bridge:
-            await write_bridge_networkd(name, bool(stp), members, mode, addr, stage_dir)
-        else:
-            # Do not recreate or take ownership of a bridge provisioned elsewhere.
-            # Networkd can configure addresses and membership on an existing bridge.
-            if update.stp is not None and update.stp != current.get("stp_enabled"):
+        source, content = _address_config_source(name, stage_dir)
+        mode, addr, secondary = _address_update_values(content, current, update)
+        path = _address_target(source, bridge_network_path(name, stage_dir), stage_dir, mode)
+        members = current.get("members", []) if update.members is None else update.members
+        for member in members:
+            validate_ifname(member)
+            if member == name:
+                raise HTTPException(400, "A bridge cannot contain itself")
+        netdev = bridge_netdev_path(name, stage_dir)
+        managed_bridge = netdev.exists()
+        if update.stp is not None:
+            if managed_bridge:
+                sections = _networkd_sections(netdev.read_text())
+                stp_lines = next((lines for header, lines in sections if header.lower() == "[bridge]"), None)
+                if stp_lines is not None:
+                    configured_stp = next((value.lower() in ("yes", "true", "on", "1")
+                                           for line in reversed(stp_lines)
+                                           for key, value in [_networkd_setting(line)] if key == "stp"), False)
+                    if configured_stp != update.stp:
+                        stp_lines[:] = [line for line in stp_lines if _networkd_setting(line)[0] != "stp"]
+                        stp_lines.append(f"STP={'yes' if update.stp else 'no'}")
+                        write_staged_file(netdev, "\n".join(line for header, lines in sections
+                                                              for line in ([header] if header else []) + lines).rstrip() + "\n")
+                elif update.stp:
+                    write_staged_file(netdev, netdev.read_text().rstrip() + "\n\n[Bridge]\nSTP=yes\n")
+            elif update.stp != current.get("stp_enabled"):
                 raise HTTPException(409, "STP on an externally provisioned bridge must be changed by its owner")
-            write_staged_file(bridge_network_path(name, stage_dir), bridge_network_content(name, mode, addr))
-            for member in members:
-                validate_ifname(member)
+        # An address-only edit must not rewrite bridge member configuration.
+        if update.members is not None:
+            old_files = list(stage_dir.glob(f"{NETWORKD_PREFIX}{name}-member-*.network"))
+            old_members = {p.name[len(f"{NETWORKD_PREFIX}{name}-member-"):-len(".network")]
+                           for p in old_files}
+            desired_members = set(members)
+            live_managed_members = {p.name[len(f"{NETWORKD_PREFIX}{name}-member-"):-len(".network")]
+                                    for p in NETWORKD_DIR.glob(f"{NETWORKD_PREFIX}{name}-member-*.network")}
+            expected_members = (set(current.get("members", [])) - live_managed_members) | old_members
+            for member in desired_members - expected_members:
                 write_staged_file(bridge_member_network_path(name, member, stage_dir),
                                   bridge_member_network_content(member, name))
-            # Remove stale manager-owned member assignments for this bridge.
-            for old_member in stage_dir.glob(f"{NETWORKD_PREFIX}{name}-member-*.network"):
+            for old_member in old_files:
                 member_name = old_member.name[len(f"{NETWORKD_PREFIX}{name}-member-"):-len(".network")]
-                if member_name not in members:
+                if member_name not in desired_members:
                     old_member.unlink()
-        path = bridge_network_path(name, stage_dir)
-        previous = networkd_addresses_for(name, "bridge")
-        secondary = normalized_secondary_addresses(
-            update.additional_addresses if update.additional_addresses is not None else previous[1:], addr)
-        add_secondary_networkd_addresses(path, secondary)
+        write_staged_file(path, _replace_networkd_address_settings(name, content, mode, addr, secondary))
         persist_staging_json()
         pending_files = _read_pending_config_json() or {}
         if pending_files.get(path.name) != path.read_text():
@@ -2834,9 +2968,13 @@ async def create_vlan(create: VlanCreate):
     try:
         validate_ifname(create.name)
         validate_ifname(create.parent)
+        if create.name == "lo":
+            raise HTTPException(400, "Protected interface name")
         if not 1 <= create.vlan_id <= 4094:
             raise HTTPException(400, "VLAN ID must be 1-4094")
-        await write_vlan_networkd(create.name, create.parent, create.vlan_id, create.mtu, create.address_mode, create.address, prepare_staging())
+        await write_vlan_networkd(create.name, create.parent, create.vlan_id, create.mtu, create.address_mode, create.address, prepare_staging(),
+                                  additional_addresses=create.additional_addresses)
+        persist_staging_json()
         return {"name": create.name, "staged": True, "message": "VLAN change staged; press Apply to activate it"}
     except HTTPException:
         raise
@@ -2890,53 +3028,31 @@ async def delete_vlan(name: str):
 @app.get("/api/vlans/{name}/addresses")
 async def vlan_configured_addresses(name: str):
     validate_ifname(name)
-    values = networkd_addresses_for(name, "vlan")
-    return {"primary": values[0] if values else None, "additional_addresses": values[1:]}
+    _, content = _address_config_source(name)
+    current = None
+    if content is None:
+        current = next((v for v in await get_vlans() if v["name"] == name), None)
+        if current is None:
+            raise HTTPException(404, "VLAN not found")
+    return _networkd_address_state(content, current)
 
 
 @app.put("/api/vlans/{name}")
 async def update_vlan(name: str, update: VlanUpdate):
+    validate_ifname(name)
     vlan = next((v for v in await get_vlans() if v["name"] == name), None)
     if vlan is None:
         raise HTTPException(404, "VLAN not found")
     try:
-        # Read the persisted manager file to retain parent and VLAN ID on an edit.
         stage_dir = prepare_staging()
-        netdev = vlan_netdev_path(name, stage_dir)
-        if not netdev.exists():
-            netdev = vlan_netdev_path(name)
-        parent = vlan.get("parent")
-        vlan_id = vlan.get("vlan_id")
-        if not parent or not vlan_id:
-            raise HTTPException(409, "Cannot determine VLAN parent or VLAN ID")
-        # Existing externally provisioned VLANs do not need a new .netdev:
-        # configure their networkd settings without claiming their creation.
-        externally_provisioned = not netdev.exists()
-        current_addr = next((a for a in vlan.get("addresses", []) if ":" not in a), None)
-        mode = update.address_mode or ("static" if current_addr else "dhcp")
-        address = update.address if update.address_mode else current_addr
-        if externally_provisioned:
-            path = vlan_network_path(name, stage_dir)
-            content = vlan_network_content(name, mode, address)
-            links = []
-            if update.mtu is not None:
-                if not 576 <= update.mtu <= 65535:
-                    raise HTTPException(400, "MTU must be between 576 and 65535")
-                links.append(f"MTUBytes={update.mtu}")
-            if update.state is not None:
-                if update.state not in ("up", "down"):
-                    raise HTTPException(400, "State must be up or down")
-                links.append(f"ActivationPolicy={update.state}")
-            if links:
-                content = content.replace("[Network]\\n", "[Link]\\n" + "\\n".join(links) + "\\n\\n[Network]\\n", 1)
-            write_staged_file(path, content)
-        else:
-            await write_vlan_networkd(name, parent, int(vlan_id), update.mtu or vlan.get("mtu"), mode, address, stage_dir, update.state)
-        path = vlan_network_path(name, stage_dir)
-        previous = networkd_addresses_for(name, "vlan")
-        secondary = normalized_secondary_addresses(
-            update.additional_addresses if update.additional_addresses is not None else previous[1:], address)
-        add_secondary_networkd_addresses(path, secondary)
+        source, content = _address_config_source(name, stage_dir)
+        mode, address, secondary = _address_update_values(content, vlan, update)
+        path = _address_target(source, vlan_network_path(name, stage_dir), stage_dir, mode)
+        # Preserve VLAN ID, parent, existing link settings and unrelated
+        # networkd options; only address/link settings are edited here.
+        updated = _replace_networkd_address_settings(
+            name, content, mode, address, secondary, mtu=update.mtu, state=update.state)
+        write_staged_file(path, updated)
         persist_staging_json()
         pending_files = _read_pending_config_json() or {}
         if pending_files.get(path.name) != path.read_text():
@@ -2946,6 +3062,53 @@ async def update_vlan(name: str, update: VlanUpdate):
         raise
     except Exception as exc:
         raise HTTPException(500, str(exc))
+
+
+@app.get("/api/connections")
+async def lan_connections(interface: str = "", client: str = "", device: str = ""):
+    """Read live tracked sessions from the selected directly connected network."""
+    interfaces = await get_interfaces()
+    networks, local = connection_tracker.interface_networks(interfaces)
+    applied = _read_applied_config_json() or {}
+    kea = applied.get("kea_dhcp") or {}
+    if not isinstance(kea, dict):
+        kea = {}
+    choices = [{"name": name, "networks": sorted(str(net) for net in prefixes)}
+               for name, prefixes in sorted(networks.items())]
+    selected = interface or connection_tracker.default_interface(networks, kea)
+    if selected and selected not in networks:
+        raise HTTPException(400, "Selected interface no longer has an IP network. Select another interface.")
+    if client:
+        try:
+            client = str(ipaddress.ip_address(client))
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid client IP address") from exc
+    try:
+        device = connection_tracker.normalize_device(device)
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid source device") from exc
+    result = {"interface": selected, "interfaces": choices, "client": client, "device": device,
+              "devices": [], "connections": [], "total_connections": 0,
+              "matching_connections": 0, "truncated": False, "warnings": [],
+              "sampled_at": int(time.time()), "available": False}
+    if not selected:
+        return result
+    families = {"ipv4" if net.version == 4 else "ipv6" for net in networks[selected]}
+    rows, warnings = await connection_tracker.read_snapshot(families)
+    if len(warnings) == len(families):
+        result["warnings"] = list(dict.fromkeys(warnings))
+        return result
+    neighbors = await get_dashboard_neighbors()
+    leases = _read_kea_leases(kea)
+    aliases = applied.get("dhcp_lease_aliases", {})
+    if not isinstance(aliases, dict):
+        aliases = {}
+    result.update(await asyncio.to_thread(connection_tracker.summarize, rows, networks, local,
+                                          selected, neighbors, leases, aliases, client, device=device))
+    result["warnings"] = warnings
+    result["available"] = True
+    result["sampled_at"] = int(time.time())
+    return result
 
 
 @app.get("/api/dashboard")

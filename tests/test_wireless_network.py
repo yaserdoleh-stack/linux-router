@@ -19,7 +19,7 @@ def test_client_bridge_no_ip():
     cfg = wm.validate('wlan0', {'mode': 'client', 'ssid': 'home', 'password': '12345678',
                                'bridge': 'lan0', 'address_mode': 'dhcp'})
     conf = wm._networkd_config('wlan0', cfg)
-    assert 'Bridge=lan0' in conf and 'DHCP=' not in conf
+    assert 'Bridge=lan0' in conf and 'DHCP=no' in conf and 'IPv6AcceptRA=no' in conf
 
 
 def test_bad_static_ip():
@@ -40,4 +40,4 @@ def test_ap_bridge_no_ip_and_no_4addr_requirement():
                                 'bridge':'lan0','address_mode':'dhcp'})
     assert cfg['address_mode'] == 'none'
     assert 'Bridge=lan0' in wm._networkd_config('wlan0', cfg)
-    assert 'DHCP=' not in wm._networkd_config('wlan0', cfg)
+    assert 'DHCP=no' in wm._networkd_config('wlan0', cfg)
