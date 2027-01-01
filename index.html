@@ -1082,7 +1082,7 @@
                     <div class="form-group" id="keaSyncIntervalGroup"><label for="keaSyncInterval">DHCP configuration pull frequency</label><select class="input" id="keaSyncInterval"><option value="30">Every 30 seconds</option><option value="60">Every 60 seconds</option><option value="300">Every 5 minutes</option></select></div>
                     <div class="form-group full"><label>Local HA address</label><div class="iface-meta" id="keaHaLocal">Automatically detected from DHCP listening interface</div><div class="form-help">Floating VRRP addresses are excluded. Exactly one permanent IPv4 address must remain. Kea HA HTTP control traffic uses TCP 8000: restrict access to the peer using firewall rules.</div></div>
                   </div>
-                  <div class="form-help" style="margin-top:12px">HA backup routers automatically pull shared DHCP settings from the primary peer at the selected frequency. The primary address is taken from <strong>Peer router permanent IPv4</strong>. Requires a shared HTTP sync token on both routers.</div>
+                  <div class="form-help" style="margin-top:12px">HA backup routers automatically pull shared DHCP settings from the primary peer at the selected frequency. The primary address is taken from <strong>Peer router permanent IPv4</strong>. Requires a shared HTTPS sync token on both routers and the primary CA certificate on the backup.</div>
                 </div>
                 <div style="margin-bottom:12px;display:flex;gap:8px;align-items:end;flex-wrap:wrap">
                   <div class="form-group" style="flex:1"><label for="keaNetworkSelect">DHCP networks</label><select class="input" id="keaNetworkSelect" onchange="switchKeaNetwork()"></select></div>
