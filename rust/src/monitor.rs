@@ -245,22 +245,80 @@ pub fn cpu_usage(previous:&std::sync::Mutex<Option<(u64,u64)>>)->f64 {
     }
     0.0
 }
+// DHCP can legitimately assign an RFC1918 or carrier-grade NAT address.
+// Ignore non-host addresses even when they have a finite/dynamic lifetime.
+fn usable_wan_ipv4(ip: Ipv4Addr) -> bool {
+    let [a,b,_,_] = ip.octets();
+    a != 0 && a != 127 && a < 224 && !(a == 169 && b == 254)
+}
+// Ipv4Addr::is_global is not stable on all supported Rust toolchains.
+fn public_wan_ipv4(ip: Ipv4Addr) -> bool {
+    let [a,b,c,d] = ip.octets();
+    usable_wan_ipv4(ip) && !ip.is_private()
+        && !(a == 100 && (64..=127).contains(&b)) // shared address space (CGNAT)
+        && !(a == 192 && b == 0 && c == 0 && !matches!(d,9|10))
+        && !(a == 192 && b == 0 && c == 2) // documentation
+        && !(a == 192 && b == 88 && c == 99) // deprecated 6to4 relay
+        && !(a == 198 && matches!(b,18|19)) // benchmarking
+        && !(a == 198 && b == 51 && c == 100) // documentation
+        && !(a == 203 && b == 0 && c == 113) // documentation
+}
+// Use only addresses currently assigned to this interface. Do not use a
+// configured but absent address, or an unrelated static private address.
+fn wan_ipv4(iface: &Value) -> Option<(&str, &'static str)> {
+    let assigned = array(&iface["addresses"]);
+    let dynamic = array(&iface["dynamic_ipv4_addresses"]);
+    assigned.iter().filter_map(Value::as_str).filter_map(|address| {
+        let ip = address.parse::<ipnet::Ipv4Net>().ok()?.addr();
+        if !usable_wan_ipv4(ip) { return None; }
+        let dhcp = dynamic.iter().any(|v|v.as_str()==Some(address));
+        let public = public_wan_ipv4(ip);
+        // Public DHCP first, then another DHCP WAN lease, then public static.
+        let (rank,source) = match (dhcp,public) {
+            (true,true) => (0,"DHCP"),
+            (true,false) => (1,"DHCP"),
+            (false,true) => (2,"Public"),
+            (false,false) => return None,
+        };
+        Some((rank,address,source))
+    }).min_by_key(|(rank,_,_)|*rank).map(|(_,address,source)|(address,source))
+}
+// Prefer the lowest-metric live IPv4 default route; use conventional WAN
+// names only if no eligible default-route device is available.
+fn wan_interface<'a>(items: &'a [Value], routes: &Value) -> Option<&'a Value> {
+    let routed = array(routes).iter().filter_map(|r| {
+        if !matches!(strval(r,"type"),""|"unicast") ||
+            array(&r["flags"]).iter().any(|f|matches!(f.as_str(),Some("linkdown"|"dead"))) {
+            return None;
+        }
+        let dev = strval(r,"dev");
+        let iface = items.iter().find(|n| dev != "lo" && !dev.is_empty() && strval(n,"name")==dev)?;
+        Some((r["metric"].as_u64().unwrap_or(0),iface))
+    }).min_by_key(|(metric,_)|*metric).map(|(_,iface)|iface);
+    routed.or_else(|| items.iter().filter(|n|strval(n,"name").starts_with("wan"))
+        .min_by_key(|n| {
+            let priority = match strval(n,"name") {"wan0.12"=>0,"wan0"=>1,_=>2};
+            (wan_ipv4(n).is_none(),strval(n,"operstate")!="up",priority)
+        }))
+}
+
 pub async fn dashboard(previous:&std::sync::Mutex<Option<(u64,u64)>>)->Result<Value> {
     let items=interfaces().await?;let root=read_config()?;
-    let (arp,wifi,events)=tokio::join!(neighbors(&root),wifi_stations(),logs(4));
+    let (arp,wifi,events,routes)=tokio::join!(neighbors(&root),wifi_stations(),logs(4),
+        cmd_json("ip",&["-j","-4","route","show","default"]));
     let rows=merge_neighbors(arp,&leases(&root),&items,&root,&wifi);
     let clients=rows.iter().filter(|n|strval(n,"interface")=="lan0"||
         (strval(n,"interface")=="DHCP (interface unknown)"&&strval(n,"source").contains("DHCP")))
         .map(|n|{let m=strval(n,"mac"); if m.is_empty(){format!("ip:{}",strval(n,"ip"))}else{format!("mac:{m}")}})
         .collect::<BTreeSet<_>>().len();
-    let wan=items.iter().find(|n|strval(n,"name")=="wan0.12")
-        .or_else(||items.iter().find(|n|strval(n,"name")=="wan0"))
-        .or_else(||items.iter().find(|n|strval(n,"name").starts_with("wan")));
+    let wan=wan_interface(&items,&routes.unwrap_or(Value::Null));
     let name=wan.map(|n|strval(n,"name"));
     let counter=|key:&str| name.map(|n|read_trim(Path::new("/sys/class/net").join(n).join("statistics").join(key)).parse::<u64>().unwrap_or(0)).unwrap_or(0);
-    let address=wan.and_then(|n|array(&n["addresses"]).iter().filter_map(Value::as_str).find(|a|!a.contains(':')));
+    let selected=wan.and_then(wan_ipv4);
+    let address=selected.map(|(a,_)|a);
+    let address_source=selected.map(|(_,source)|source);
     let kernel=read_trim("/proc/sys/kernel/osrelease");
-    Ok(json!({"internet":{"connected":wan.is_some_and(|n|strval(n,"operstate")=="up"),"address":address},
+    Ok(json!({"internet":{"connected":wan.is_some_and(|n|strval(n,"operstate")=="up"),"address":address,"address_source":address_source,"interface":name},
       "clients":clients,"neighbors":rows,"traffic":{"interface":name,"rx_bytes":counter("rx_bytes"),
       "tx_bytes":counter("tx_bytes"),"download":"—","upload":"—"},
       "system":{"hostname":hostname(),"os":format!("Linux-{kernel}"),"kernel":kernel,"cpu_percent":cpu_usage(previous)},
@@ -270,6 +328,45 @@ pub async fn dashboard(previous:&std::sync::Mutex<Option<(u64,u64)>>)->Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wan_prefers_live_dhcp_over_static_management() {
+        let iface=json!({"addresses":["192.168.1.5/24","8.8.4.4/24","9.9.9.9/24","2001:db8::1/64"],
+            "dynamic_ipv4_addresses":["9.9.9.9/24"]});
+        assert_eq!(wan_ipv4(&iface),Some(("9.9.9.9/24","DHCP")));
+        let private_dhcp=json!({"addresses":["192.168.1.5/24","100.64.1.2/24"],
+            "dynamic_ipv4_addresses":["100.64.1.2/24"]});
+        assert_eq!(wan_ipv4(&private_dhcp),Some(("100.64.1.2/24","DHCP")));
+        let multiple=json!({"addresses":["10.1.2.3/24","9.9.9.9/24"],
+            "dynamic_ipv4_addresses":["10.1.2.3/24","9.9.9.9/24"]});
+        assert_eq!(wan_ipv4(&multiple),Some(("9.9.9.9/24","DHCP")));
+    }
+    #[test]
+    fn wan_public_static_or_no_address() {
+        let iface=json!({"addresses":["192.168.1.5/24","8.8.4.4/24"],
+            "dynamic_ipv4_addresses":["9.9.9.9/24"]});
+        assert_eq!(wan_ipv4(&iface),Some(("8.8.4.4/24","Public")));
+        let private=json!({"addresses":["192.168.1.5/24","10.0.0.1/8","172.16.0.1/12",
+            "100.64.1.2/24","169.254.1.1/16","198.18.1.1/24","203.0.113.1/24",
+            "127.0.0.1/8","0.0.0.0/32","224.0.0.1/32","240.0.0.1/24","2001:db8::1/64"],
+            "dynamic_ipv4_addresses":["169.254.1.1/16"]});
+        assert_eq!(wan_ipv4(&private),None);
+        assert_eq!(wan_ipv4(&json!({})),None);
+    }
+    #[test]
+    fn wan_default_route_and_named_fallback() {
+        let items=vec![
+            json!({"name":"wan0.12","operstate":"up","addresses":["192.168.1.5/24"]}),
+            json!({"name":"wan0","operstate":"up","addresses":["9.9.9.9/24"]}),
+            json!({"name":"enp1s0","operstate":"up","addresses":["8.8.4.4/24"],
+                "dynamic_ipv4_addresses":["8.8.4.4/24"]}),
+        ];
+        let routes=json!([{"dev":"wan0","metric":200},{"dev":"enp1s0","metric":100},
+            {"dev":"wan0.12","metric":50,"flags":["linkdown"]},{"dev":"missing","metric":1}]);
+        assert_eq!(wan_interface(&items,&routes).map(|v|strval(v,"name")),Some("enp1s0"));
+        assert_eq!(wan_interface(&items,&json!([])).map(|v|strval(v,"name")),Some("wan0"));
+        assert_eq!(wan_interface(&items,&json!([{"dev":"wan0.12"}])).map(|v|strval(v,"name")),Some("wan0.12"));
+        assert!(wan_interface(&items[2..],&json!([])).is_none());
+    }
     #[test]
     fn neighbors_keep_interfaces_and_last_ip() {
         let rows=neighbors_from(&json!([

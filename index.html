@@ -849,7 +849,7 @@
           <div class="card stat">
             <div class="stat-label">WAN Address</div>
             <div class="stat-value mono" id="dashboardWanAddress" style="font-size:20px">—</div>
-            <div class="stat-sub">Live kernel interface data</div>
+            <div class="stat-sub" id="dashboardWanAddressSub">DHCP or public IPv4</div>
           </div>
           <div class="card stat">
             <div class="stat-label">LAN Clients</div>
@@ -1360,6 +1360,7 @@
       const internet = document.getElementById("dashboardInternet");
       const internetSub = document.getElementById("dashboardInternetSub");
       const wanAddress = document.getElementById("dashboardWanAddress");
+      const wanAddressSub = document.getElementById("dashboardWanAddressSub");
       const clients = document.getElementById("dashboardClients");
       const cpu = document.getElementById("dashboardCpu");
       const traffic = document.getElementById("dashboardTrafficSummary");
@@ -1371,6 +1372,13 @@
       }
       if (internetSub) internetSub.textContent = connected ? "WAN interface is up" : "WAN interface is down";
       if (wanAddress) wanAddress.textContent = data.internet?.address || "—";
+      if (wanAddressSub) {
+        const iface = data.internet?.interface;
+        const source = data.internet?.address_source;
+        wanAddressSub.textContent = data.internet?.address
+          ? [source === "DHCP" ? "DHCP IPv4" : source === "Public" ? "Public IPv4" : "IPv4", iface].filter(Boolean).join(" · ")
+          : "No DHCP or public IPv4" + (iface ? " · " + iface : "");
+      }
       if (clients) clients.textContent = data.clients ?? "—";
       if (cpu) cpu.textContent = data.system?.cpu_percent != null ? `${data.system.cpu_percent}%` : "—";
       updateWanTraffic(data.traffic);

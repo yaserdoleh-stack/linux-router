@@ -50,7 +50,7 @@ configuration files, or require Apply Changes.
 
 ### Connected devices and neighbors
 
-Open **Dashboard → Neighbors** for the dedicated live ARP and DHCP client view. The main dashboard is under **Dashboard → Overview**. Wireless configuration is under **Network → Interfaces → Wireless**. The Neighbors Source column identifies associated local AP clients by MAC address using `iw`, for example `ARP + DHCP + Wi-Fi (wlan0)`. Devices behind external access points cannot be identified by this method. Screenshots below show the earlier layout.
+Open **Dashboard → Neighbors** for the dedicated live ARP and DHCP client view. The main dashboard is under **Dashboard → Overview**. Its WAN Address card uses the active IPv4 default-route interface (or a conventional WAN interface when no usable default route is available). It prefers a live DHCP IPv4 address, including a private or carrier-grade NAT lease, then a public static IPv4 address. Additional private static management addresses are not displayed in this card; they remain visible under Interfaces. If neither kind of address exists, the card shows no WAN IPv4 address. Wireless configuration is under **Network → Interfaces → Wireless**. The Neighbors Source column identifies associated local AP clients by MAC address using `iw`, for example `ARP + DHCP + Wi-Fi (wlan0)`. Devices behind external access points cannot be identified by this method. Screenshots below show the earlier layout.
 
 ![ARP neighbors and DHCP clients](screenshots/neighbors-1.png)
 
